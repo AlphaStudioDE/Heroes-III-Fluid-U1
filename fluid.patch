@@ -1,0 +1,2214 @@
+diff --git a/client/CMakeLists.txt b/client/CMakeLists.txt
+index 232538e..b66cece 100644
+--- a/client/CMakeLists.txt
++++ b/client/CMakeLists.txt
+@@ -585,3 +585,15 @@ endif()
+ 
+ vcmi_set_output_dir(vcmiclientcommon "")
+ enable_pch(vcmiclientcommon)
++
++option(FLUID_U1 "Present frames on the Snapmaker U1 LCD through Fluid" OFF)
++if(FLUID_U1)
++	target_sources(vcmiclientcommon PRIVATE fluid/fluid_touch.c fluid/fluid_present.c fluid/doom_u1_egl_output.c
++		fluid/doom_u1_frame_bridge.c fluid/u1_gpu_game_producer.c fluid/u1_gpu_frame_ipc.c)
++	set_source_files_properties(fluid/fluid_touch.c fluid/fluid_present.c fluid/doom_u1_egl_output.c
++		fluid/doom_u1_frame_bridge.c fluid/u1_gpu_game_producer.c fluid/u1_gpu_frame_ipc.c
++		PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
++	target_include_directories(vcmiclientcommon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/fluid)
++	target_compile_definitions(vcmiclientcommon PRIVATE FLUID_U1)
++	target_link_libraries(vcmiclientcommon PRIVATE GLESv2 ${CMAKE_DL_LIBS})
++endif()
+diff --git a/client/eventsSDL/InputSourceGameController.cpp b/client/eventsSDL/InputSourceGameController.cpp
+index ff2519c..82f62eb 100644
+--- a/client/eventsSDL/InputSourceGameController.cpp
++++ b/client/eventsSDL/InputSourceGameController.cpp
+@@ -21,6 +21,9 @@
+ 
+ #include "../../lib/CConfigHandler.h"
+ 
++#include <SDL_gamecontroller.h>
++#include <SDL_timer.h>
++
+ void InputSourceGameController::gameControllerDeleter(SDL_GameController * gameController)
+ {
+ 	if(gameController)
+@@ -247,6 +250,29 @@ int InputSourceGameController::getMoveDis(float planDis)
+ 
+ void InputSourceGameController::handleUpdate()
+ {
++	// Fluid U1: hold Start + L1 + R1 for 1 s to request quit (the game asks to confirm)
++	static uint32_t chordSince = 0;
++	static bool chordSent = false;
++	bool chord = false;
++	for(const auto & pad : gameControllerMap)
++		chord |= SDL_GameControllerGetButton(pad.second.get(), SDL_CONTROLLER_BUTTON_START)
++			&& SDL_GameControllerGetButton(pad.second.get(), SDL_CONTROLLER_BUTTON_LEFTSHOULDER)
++			&& SDL_GameControllerGetButton(pad.second.get(), SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
++	if(!chord)
++	{
++		chordSince = 0;
++		chordSent = false;
++	}
++	else if(chordSince == 0)
++		chordSince = SDL_GetTicks();
++	else if(!chordSent && SDL_GetTicks() - chordSince >= 1000)
++	{
++		SDL_Event quit{};
++		quit.type = SDL_QUIT;
++		SDL_PushEvent(&quit);
++		chordSent = true;
++	}
++
+ 	std::chrono::steady_clock::time_point nowMs = std::chrono::steady_clock::now();
+ 
+ 	if(lastCheckTime == std::chrono::steady_clock::time_point())
+diff --git a/client/fluid/doom_u1_egl_output.c b/client/fluid/doom_u1_egl_output.c
+new file mode 100644
+index 0000000..9ebd683
+--- /dev/null
++++ b/client/fluid/doom_u1_egl_output.c
+@@ -0,0 +1,296 @@
++#define _GNU_SOURCE
++#include "doom_u1_egl_output.h"
++#include "doom_u1_frame_bridge.h"
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES2/gl2.h>
++#include <GLES2/gl2ext.h>
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <poll.h>
++#include <stdio.h>
++#include <linux/dma-heap.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++static struct {
++    void *library;
++    EGLDisplay display;
++    EGLContext context;
++    PFNEGLGETPROCADDRESSPROC proc;
++    PFNEGLMAKECURRENTPROC make_current;
++    PFNEGLDESTROYCONTEXTPROC destroy_context;
++    PFNEGLTERMINATEPROC terminate;
++    GLuint scratch_texture, scratch_fbo;
++} render_context;
++
++bool doom_u1_context_activate(bool active)
++{
++    if (render_context.context == EGL_NO_CONTEXT) return false;
++    return render_context.make_current(render_context.display, EGL_NO_SURFACE, EGL_NO_SURFACE,
++                                       active ? render_context.context : EGL_NO_CONTEXT) == EGL_TRUE;
++}
++
++void *doom_u1_context_proc(const char *name)
++{
++    if (!render_context.library) return NULL;
++    void *address = (void *)render_context.proc(name);
++    return address ? address : dlsym(render_context.library, name);
++}
++
++void doom_u1_context_close(void)
++{
++    if (render_context.context != EGL_NO_CONTEXT) {
++        if (doom_u1_context_activate(true)) {
++            if (render_context.scratch_fbo) glDeleteFramebuffers(1, &render_context.scratch_fbo);
++            if (render_context.scratch_texture) glDeleteTextures(1, &render_context.scratch_texture);
++        }
++        doom_u1_context_activate(false);
++        render_context.destroy_context(render_context.display, render_context.context);
++    }
++    if (render_context.display != EGL_NO_DISPLAY)
++        render_context.terminate(render_context.display);
++    if (render_context.library) dlclose(render_context.library);
++    memset(&render_context, 0, sizeof render_context);
++}
++
++int doom_u1_context_open(void)
++{
++    if (render_context.context != EGL_NO_CONTEXT)
++        return doom_u1_context_activate(true) ? 0 : -EIO;
++    const bool trace = getenv("DOOM_U1_TRACE_EGL") != NULL;
++    render_context.library = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
++    if (!render_context.library) return -ENOSYS;
++#define EGL_LOAD(type, name) type name = (type)dlsym(render_context.library, #name); if (!name) goto fail
++    EGL_LOAD(PFNEGLGETDISPLAYPROC, eglGetDisplay);
++    EGL_LOAD(PFNEGLINITIALIZEPROC, eglInitialize);
++    EGL_LOAD(PFNEGLBINDAPIPROC, eglBindAPI);
++    EGL_LOAD(PFNEGLCHOOSECONFIGPROC, eglChooseConfig);
++    EGL_LOAD(PFNEGLCREATECONTEXTPROC, eglCreateContext);
++    EGL_LOAD(PFNEGLGETPROCADDRESSPROC, eglGetProcAddress);
++    EGL_LOAD(PFNEGLMAKECURRENTPROC, eglMakeCurrent);
++    EGL_LOAD(PFNEGLDESTROYCONTEXTPROC, eglDestroyContext);
++    EGL_LOAD(PFNEGLTERMINATEPROC, eglTerminate);
++#undef EGL_LOAD
++    render_context.proc = eglGetProcAddress;
++    render_context.make_current = eglMakeCurrent;
++    render_context.destroy_context = eglDestroyContext;
++    render_context.terminate = eglTerminate;
++    const EGLint attributes[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
++        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
++        EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
++    const EGLint client[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
++    EGLConfig config;
++    EGLint count;
++    if (trace) fputs("U1 EGL: initialize display\n", stderr);
++    render_context.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++    if (render_context.display == EGL_NO_DISPLAY || !eglInitialize(render_context.display, NULL, NULL) ||
++        !eglBindAPI(EGL_OPENGL_ES_API) ||
++        !eglChooseConfig(render_context.display, attributes, &config, 1, &count) || count < 1)
++        goto fail;
++    if (trace) fputs("U1 EGL: create context\n", stderr);
++    render_context.context = eglCreateContext(render_context.display, config, EGL_NO_CONTEXT, client);
++    if (trace) fputs("U1 EGL: make context current\n", stderr);
++    if (!doom_u1_context_activate(true)) goto fail;
++    const char *renderer = (const char *)glGetString(GL_RENDERER);
++    if (!renderer || !strstr(renderer, "Mali")) goto fail;
++    glGenTextures(1, &render_context.scratch_texture);
++    glBindTexture(GL_TEXTURE_2D, render_context.scratch_texture);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, DOOM_U1_WIDTH, DOOM_U1_HEIGHT, 0,
++                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++    glGenFramebuffers(1, &render_context.scratch_fbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, render_context.scratch_fbo);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
++                           render_context.scratch_texture, 0);
++    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE || glGetError()) goto fail;
++    glBindTexture(GL_TEXTURE_2D, 0);
++    return 0;
++fail:
++    doom_u1_context_close();
++    return -EIO;
++}
++
++static struct {
++    DoomU1FrameBridge bridge;
++    void *egl;
++    EGLDisplay display;
++    EGLImageKHR image;
++    PFNEGLDESTROYIMAGEKHRPROC destroy_image;
++    PFNEGLCREATESYNCKHRPROC create_sync;
++    PFNEGLDESTROYSYNCKHRPROC destroy_sync;
++    PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_fence;
++    GLuint texture, fbo;
++    int dma, pending;
++    /* A failed submit/release prevents normal reuse of this target. */
++    bool abandoned, frame_ready, ended;
++} output = {.dma = -1, .pending = -1};
++
++static bool is_disconnect(int result)
++{
++    return result == -ECANCELED || result == -EPIPE || result == -ECONNRESET;
++}
++
++bool doom_u1_output_ended(void)
++{
++    return output.ended;
++}
++
++static bool read_value(const char *text, uint64_t limit, uint64_t *result)
++{
++    if (!text || *text < '0' || *text > '9') return false;
++    char *end;
++    errno = 0;
++    unsigned long long value = strtoull(text, &end, 10);
++    if (errno || *end || value > limit) return false;
++    *result = value;
++    return true;
++}
++
++bool doom_u1_stop_requested(void)
++{
++    static int stop_fd = -2;
++    if (stop_fd == -2) {
++        uint64_t value;
++        stop_fd = read_value(getenv("DOOM_U1_STOP_FD"), INT_MAX, &value) && value >= 3
++            ? (int)value : -1;
++    }
++    if (stop_fd < 0) return false;
++
++    // Keep the eventfd readable for the receiver and the FrameRef fence waits.
++    struct pollfd descriptor = {.fd = stop_fd, .events = POLLIN};
++    return poll(&descriptor, 1, 0) > 0 &&
++        (descriptor.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL));
++}
++
++static int configure_output(void)
++{
++    const char *const names[] = {"DOOM_U1_DATA_FD", "DOOM_U1_CONTROL_FD", "DOOM_U1_STOP_FD",
++                                 "DOOM_U1_RECEIVER_UID", "DOOM_U1_SESSION"};
++    uint64_t values[5];
++    bool enabled = false;
++    for (unsigned i = 0; i < 5; ++i) enabled |= getenv(names[i]) != NULL;
++    if (!enabled) return 0;
++    for (unsigned i = 0; i < 5; ++i)
++        if (!read_value(getenv(names[i]), i == 4 ? UINT64_MAX : INT_MAX, &values[i]))
++            return -EINVAL;
++    if (values[0] < 3 || values[1] < 3 || values[2] < 3 || !values[4])
++        return -EINVAL;
++
++    output.egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
++    if (!output.egl) return -ENOSYS;
++    PFNEGLGETCURRENTDISPLAYPROC current = (PFNEGLGETCURRENTDISPLAYPROC)dlsym(output.egl, "eglGetCurrentDisplay");
++    PFNEGLGETPROCADDRESSPROC proc = (PFNEGLGETPROCADDRESSPROC)dlsym(output.egl, "eglGetProcAddress");
++    if (!current || !proc) return -ENOSYS;
++    output.display = current();
++    if (output.display == EGL_NO_DISPLAY) return -ENODEV;
++    const char *renderer = (const char *)glGetString(GL_RENDERER);
++    if (!renderer || !strstr(renderer, "Mali")) return -ENODEV;
++    PFNEGLCREATEIMAGEKHRPROC image = (PFNEGLCREATEIMAGEKHRPROC)proc("eglCreateImageKHR");
++    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC attach =
++        (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)proc("glEGLImageTargetTexture2DOES");
++    output.destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)proc("eglDestroyImageKHR");
++    output.create_sync = (PFNEGLCREATESYNCKHRPROC)proc("eglCreateSyncKHR");
++    output.destroy_sync = (PFNEGLDESTROYSYNCKHRPROC)proc("eglDestroySyncKHR");
++    output.dup_fence = (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)proc("eglDupNativeFenceFDANDROID");
++    if (!image || !attach || !output.destroy_image || !output.create_sync ||
++        !output.destroy_sync || !output.dup_fence)
++        return -ENOSYS;
++
++    int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
++    if (heap < 0) return -errno;
++    const unsigned stride = DOOM_U1_WIDTH * 4u;
++    struct dma_heap_allocation_data allocation = {
++        .len = stride * DOOM_U1_HEIGHT, .fd_flags = O_RDWR | O_CLOEXEC
++    };
++    int error = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &allocation) ? -errno : 0;
++    close(heap);
++    if (error) return error;
++    output.dma = (int)allocation.fd;
++    const EGLint attributes[] = {EGL_WIDTH, DOOM_U1_WIDTH, EGL_HEIGHT, DOOM_U1_HEIGHT,
++        EGL_LINUX_DRM_FOURCC_EXT, U1_GPU_FRAME_ARGB8888, EGL_DMA_BUF_PLANE0_FD_EXT, output.dma,
++        EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0, EGL_DMA_BUF_PLANE0_PITCH_EXT, stride, EGL_NONE};
++    output.image = image(output.display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attributes);
++    if (output.image == EGL_NO_IMAGE_KHR) return -EIO;
++    glGenTextures(1, &output.texture);
++    glBindTexture(GL_TEXTURE_2D, output.texture);
++    attach(GL_TEXTURE_2D, (GLeglImageOES)output.image);
++    glGenFramebuffers(1, &output.fbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, output.fbo);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, output.texture, 0);
++    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE || glGetError() != GL_NO_ERROR)
++        return -EIO;
++
++    return doom_u1_frame_start(&output.bridge, (int)values[0], (int)values[1], (int)values[2],
++                               (uid_t)values[3], values[4], stride, 2500);
++}
++
++int doom_u1_output_begin(unsigned *fbo, bool gameplay)
++{
++    output.frame_ready = false;
++    const char *only_gameplay = getenv("DOOM_U1_CAPTURE_GAMEPLAY");
++    if (output.ended || (only_gameplay && !strcmp(only_gameplay, "1") && !gameplay)) {
++        *fbo = render_context.scratch_fbo;
++        return 0;
++    }
++    if (!output.fbo) {
++        int result = configure_output();
++        if (is_disconnect(result)) {
++            output.ended = true;
++            *fbo = render_context.scratch_fbo;
++            return 0;
++        }
++        if (result) return result;
++    }
++    if (output.fbo && !doom_u1_frame_can_render(&output.bridge)) return -EBUSY;
++    *fbo = output.fbo ? output.fbo : render_context.scratch_fbo;
++    output.frame_ready = output.fbo != 0;
++    return 0;
++}
++
++int doom_u1_output_present(void)
++{
++    if (!output.frame_ready) return 0;
++    output.frame_ready = false;
++    const EGLint attributes[] = {EGL_NONE};
++    EGLSyncKHR sync = output.create_sync(output.display, EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
++    output.abandoned = true;
++    if (sync == EGL_NO_SYNC_KHR) return -EIO;
++    glFlush();
++    output.pending = output.dup_fence(output.display, sync);
++    output.destroy_sync(output.display, sync);
++    if (output.pending < 0) return -EIO;
++    int result = doom_u1_frame_submit(&output.bridge, output.dma, output.pending, 250);
++    if (!result) result = doom_u1_frame_reap(&output.bridge, 2500);
++    if (result) {
++        /* Preserve local ownership until GPU completion, even on pre-send STOP. */
++        u1_gpu_frame_fence_wait(output.pending, 2000);
++        if (is_disconnect(result)) {
++            output.ended = true;
++            return 0;
++        }
++        return result;
++    }
++    close(output.pending);
++    output.pending = -1;
++    output.abandoned = false;
++    return 1;
++}
++
++void doom_u1_output_close(void)
++{
++    /* The supervisor terminates the process on an incomplete release.
++     * Its receiver, if any, holds its own DMA-BUF reference until done. */
++    if (output.abandoned) return;
++    if (output.fbo) glDeleteFramebuffers(1, &output.fbo);
++    if (output.texture) glDeleteTextures(1, &output.texture);
++    if (output.image != EGL_NO_IMAGE_KHR)
++        output.destroy_image(output.display, output.image);
++    if (output.dma >= 0) close(output.dma);
++    if (output.egl) dlclose(output.egl);
++    memset(&output, 0, sizeof output);
++    output.dma = output.pending = -1;
++}
+diff --git a/client/fluid/doom_u1_egl_output.h b/client/fluid/doom_u1_egl_output.h
+new file mode 100644
+index 0000000..ba0ff72
+--- /dev/null
++++ b/client/fluid/doom_u1_egl_output.h
+@@ -0,0 +1,22 @@
++#ifndef DOOM_U1_EGL_OUTPUT_H
++#define DOOM_U1_EGL_OUTPUT_H
++#include <stdbool.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++int doom_u1_context_open(void);
++bool doom_u1_context_activate(bool active);
++void *doom_u1_context_proc(const char *name);
++void doom_u1_context_close(void);
++/* Output is optional until a launcher supplies all FrameRef descriptors. */
++int doom_u1_output_begin(unsigned *fbo, bool gameplay);
++int doom_u1_output_present(void);
++bool doom_u1_output_ended(void);
++bool doom_u1_stop_requested(void);
++void doom_u1_output_close(void);
++#ifdef __cplusplus
++}
++
++struct DoomU1StopDuringLoad {};
++#endif
++#endif
+diff --git a/client/fluid/doom_u1_frame_bridge.c b/client/fluid/doom_u1_frame_bridge.c
+new file mode 100644
+index 0000000..0f05de8
+--- /dev/null
++++ b/client/fluid/doom_u1_frame_bridge.c
+@@ -0,0 +1,58 @@
++#define _POSIX_C_SOURCE 200809L
++#include "doom_u1_frame_bridge.h"
++
++#include <errno.h>
++#include <time.h>
++
++int doom_u1_frame_start(DoomU1FrameBridge *bridge, int data, int control,
++                        int stop, uid_t receiver_uid, uint64_t session,
++                        uint32_t stride, int timeout_ms)
++{
++    if (!bridge || stride < DOOM_U1_WIDTH * 4 || stride % 4)
++        return -EINVAL;
++
++    int result = u1_gpu_game_producer_start(&bridge->producer, data, control,
++                                            stop, receiver_uid, session, timeout_ms);
++    if (!result)
++        bridge->stride = stride;
++    return result;
++}
++
++int doom_u1_frame_submit(DoomU1FrameBridge *bridge, int buffer_fd,
++                         int acquire_fd, int timeout_ms)
++{
++    if (!doom_u1_frame_can_render(bridge) || buffer_fd < 0 || acquire_fd < 0)
++        return -EINVAL;
++
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1)
++        return -errno;
++
++    U1GpuFrame frame = {
++        .magic = U1_GPU_FRAME_MAGIC,
++        .version = U1_GPU_FRAME_VERSION,
++        .sequence = bridge->producer.next_sequence,
++        .slot = 0,
++        .fourcc = U1_GPU_FRAME_ARGB8888,
++        .width = DOOM_U1_WIDTH,
++        .height = DOOM_U1_HEIGHT,
++        .stride = bridge->stride,
++        .flags = U1_GPU_FRAME_FENCE,
++        .modifier = U1_GPU_FRAME_LINEAR,
++        .timestamp_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) + now.tv_nsec
++    };
++    return u1_gpu_game_producer_submit(&bridge->producer, &frame,
++                                       buffer_fd, acquire_fd, timeout_ms);
++}
++
++int doom_u1_frame_reap(DoomU1FrameBridge *bridge, int timeout_ms)
++{
++    if (!bridge)
++        return -EINVAL;
++    return u1_gpu_game_producer_reap(&bridge->producer, timeout_ms);
++}
++
++bool doom_u1_frame_can_render(const DoomU1FrameBridge *bridge)
++{
++    return bridge && bridge->stride && u1_gpu_game_producer_quiescent(&bridge->producer);
++}
+diff --git a/client/fluid/doom_u1_frame_bridge.h b/client/fluid/doom_u1_frame_bridge.h
+new file mode 100644
+index 0000000..c30e4b3
+--- /dev/null
++++ b/client/fluid/doom_u1_frame_bridge.h
+@@ -0,0 +1,37 @@
++#ifndef DOOM_U1_FRAME_BRIDGE_H
++#define DOOM_U1_FRAME_BRIDGE_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include "gui/u1_gpu_game_producer.h"
++
++enum { DOOM_U1_WIDTH = 480, DOOM_U1_HEIGHT = 320 };
++
++/* The engine uses this on its render thread. The supplied descriptors remain
++ * owned by the caller, except the release fence managed by producer. */
++typedef struct {
++    U1GpuGameProducer producer;
++    uint32_t stride;
++} DoomU1FrameBridge;
++
++/* Initialize bridge to zero before the first call. data/control are already
++ * connected FrameRef sockets and stop is the supervisor cancellation event. */
++int doom_u1_frame_start(DoomU1FrameBridge *bridge, int data, int control,
++                        int stop, uid_t receiver_uid, uint64_t session,
++                        uint32_t stride, int timeout_ms);
++
++/* The buffer is a single-plane AR24 LINEAR DMA-BUF at offset zero. Keep the
++ * buffer and producer's acquire fence valid until submit has returned AND
++ * producer GPU work has finished, including if submit fails before delivery.
++ * A successful submit also requires a successful reap before reuse. */
++int doom_u1_frame_submit(DoomU1FrameBridge *bridge, int buffer_fd,
++                         int acquire_fd, int timeout_ms);
++int doom_u1_frame_reap(DoomU1FrameBridge *bridge, int timeout_ms);
++bool doom_u1_frame_can_render(const DoomU1FrameBridge *bridge);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/client/fluid/fluid_present.c b/client/fluid/fluid_present.c
+new file mode 100644
+index 0000000..28c1a3e
+--- /dev/null
++++ b/client/fluid/fluid_present.c
+@@ -0,0 +1,77 @@
++/* VCMI software frame -> 480x320 letterbox -> FrameRef DMA-BUF */
++#include "fluid_present.h"
++#include "fluid_touch.h"
++#include "doom_u1_egl_output.h"
++#include <GLES2/gl2.h>
++#include <SDL.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++static void fail(const char *what, int code)
++{
++    fprintf(stderr, "Fluid present: %s (%d)\n", what, code);
++    exit(3);
++}
++
++void fluid_present(SDL_Renderer *renderer)
++{
++    static SDL_Surface *full, *lcd;
++    static unsigned char flipped[480 * 320 * 4];
++    if (!getenv("DOOM_U1_DATA_FD"))
++        return; /* not started by Fluid */
++    if (doom_u1_stop_requested()) {
++        doom_u1_output_close();
++        _Exit(0);
++    }
++
++    int w, h;
++    if (SDL_GetRendererOutputSize(renderer, &w, &h) || w <= 0 || h <= 0)
++        fail(SDL_GetError(), -1);
++    if (!full || full->w != w || full->h != h) {
++        SDL_FreeSurface(full);
++        full = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_RGBA32);
++        if (full)
++            SDL_SetSurfaceBlendMode(full, SDL_BLENDMODE_NONE);
++    }
++    if (!lcd)
++        lcd = SDL_CreateRGBSurfaceWithFormat(0, 480, 320, 32, SDL_PIXELFORMAT_RGBA32);
++    if (!full || !lcd || SDL_RenderReadPixels(renderer, NULL, SDL_PIXELFORMAT_RGBA32,
++                                              full->pixels, full->pitch))
++        fail(SDL_GetError(), -1);
++
++    double sx = 480.0 / w, sy = 320.0 / h, scale = sx < sy ? sx : sy;
++    SDL_Rect dst = {0, 0, (int)(w * scale + .5), (int)(h * scale + .5)};
++    dst.x = (480 - dst.w) / 2;
++    dst.y = (320 - dst.h) / 2;
++    SDL_FillRect(lcd, NULL, SDL_MapRGBA(lcd->format, 0, 0, 0, 255));
++    if (SDL_SoftStretchLinear(full, NULL, lcd, &dst))
++        fail(SDL_GetError(), -1);
++    fluid_touch_poll(&dst, w, h);
++
++    /* GL output is bottom-up; FLUID_NO_FLIP=1 if the picture is upside down */
++    const int flip = !getenv("FLUID_NO_FLIP");
++    for (int y = 0; y < 320; ++y)
++        SDL_memcpy(flipped + y * 480 * 4,
++                   (unsigned char *)lcd->pixels + (flip ? 319 - y : y) * lcd->pitch, 480 * 4);
++
++    int rc = doom_u1_context_open();
++    if (rc)
++        fail("Mali context", rc);
++    unsigned fbo = 0;
++    rc = doom_u1_output_begin(&fbo, true);
++    if (rc)
++        fail("output begin", rc);
++    GLint texture = 0;
++    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                          GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &texture);
++    glBindTexture(GL_TEXTURE_2D, (GLuint)texture);
++    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 480, 320, GL_RGBA, GL_UNSIGNED_BYTE, flipped);
++    rc = doom_u1_output_present();
++    if (rc < 0)
++        fail("present", rc);
++    if (doom_u1_output_ended()) {
++        doom_u1_output_close();
++        _Exit(0);
++    }
++}
+diff --git a/client/fluid/fluid_present.h b/client/fluid/fluid_present.h
+new file mode 100644
+index 0000000..0fcef64
+--- /dev/null
++++ b/client/fluid/fluid_present.h
+@@ -0,0 +1,10 @@
++#pragma once
++#include <SDL_render.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* Call right before SDL_RenderPresent: copies the frame to the Fluid LCD. */
++void fluid_present(SDL_Renderer *renderer);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/client/fluid/fluid_touch.c b/client/fluid/fluid_touch.c
+new file mode 100644
+index 0000000..5a8d47a
+--- /dev/null
++++ b/client/fluid/fluid_touch.c
+@@ -0,0 +1,175 @@
++/* Read-only evdev reader for the U1 panel (no grab), first contact -> SDL finger events */
++#define _GNU_SOURCE
++#include "fluid_touch.h"
++#include <SDL.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/input.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#define SLOTS 10
++static struct { int id, x, y; } slot[SLOTS];
++static struct input_absinfo ax, ay;
++static int fd = -1, cur, active = -1, dropped;
++static int down;           /* finger currently reported to the game */
++static float lastx, lasty;
++static SDL_Rect view;
++
++static void emit(Uint32 type, float x, float y)
++{
++    SDL_Event e;
++    SDL_zero(e);
++    e.type = type;
++    e.tfinger.timestamp = SDL_GetTicks();
++    e.tfinger.touchId = 1;
++    e.tfinger.x = x;
++    e.tfinger.y = y;
++    if (type == SDL_FINGERMOTION) {
++        e.tfinger.dx = x - lastx;
++        e.tfinger.dy = y - lasty;
++    }
++    e.tfinger.pressure = type == SDL_FINGERUP ? 0 : 1;
++    lastx = x;
++    lasty = y;
++    SDL_PushEvent(&e);
++}
++
++static float norm(int v, const struct input_absinfo *a)
++{
++    float f = (float)(v - a->minimum) / (a->maximum - a->minimum);
++    return f < 0 ? 0 : f > 1 ? 1 : f;
++}
++
++static void release(void)
++{
++    if (down)
++        emit(SDL_FINGERUP, lastx, lasty);
++    down = 0;
++    active = -1;
++}
++
++/* apply the state collected up to SYN_REPORT */
++static void report(void)
++{
++    if (active >= 0 && slot[active].id < 0) {
++        release();
++        return;
++    }
++    int fresh = 0;
++    if (active < 0) {
++        for (int i = 0; i < SLOTS && active < 0; ++i)
++            if (slot[i].id >= 0)
++                active = i, fresh = 1;
++        if (active < 0)
++            return;
++    }
++    float u = norm(slot[active].x, &ax), v = norm(slot[active].y, &ay), t;
++    /* panel orientation, verify on the corners: FLUID_TOUCH=swap,flipx,flipy */
++    const char *o = getenv("FLUID_TOUCH");
++    if (o && strstr(o, "swap")) t = u, u = v, v = t;
++    if (o && strstr(o, "flipx")) u = 1 - u;
++    if (o && strstr(o, "flipy")) v = 1 - v;
++    float px = u * 479, py = v * 319;
++    float x = (px - view.x) / (view.w - 1), y = (py - view.y) / (view.h - 1);
++    /* Never turn a contact starting on the border into a game action. */
++    if (!fresh && !down) return;
++    if (fresh && (x < 0 || x > 1 || y < 0 || y > 1)) return;
++    x = x < 0 ? 0 : x > 1 ? 1 : x;
++    y = y < 0 ? 0 : y > 1 ? 1 : y;
++    if (!down)
++        emit(SDL_FINGERDOWN, x, y), down = 1;
++    else if (x != lastx || y != lasty)
++        emit(SDL_FINGERMOTION, x, y);
++}
++
++/* after SYN_DROPPED: read the real slot state back from the kernel */
++static void resync(void)
++{
++    struct { __u32 code; __s32 v[SLOTS]; } id, x, y;
++    memset(&id, 0xff, sizeof id);
++    id.code = ABS_MT_TRACKING_ID;
++    memset(&x, 0, sizeof x);
++    memset(&y, 0, sizeof y);
++    x.code = ABS_MT_POSITION_X;
++    y.code = ABS_MT_POSITION_Y;
++    struct input_absinfo s;
++    int old = active >= 0 ? slot[active].id : -1;
++    if (ioctl(fd, EVIOCGMTSLOTS(sizeof id), &id) < 0 ||
++        ioctl(fd, EVIOCGMTSLOTS(sizeof x), &x) < 0 ||
++        ioctl(fd, EVIOCGMTSLOTS(sizeof y), &y) < 0 ||
++        ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &s) < 0) {
++        for (int i = 0; i < SLOTS; ++i) slot[i].id = -1;
++        release();
++        return;
++    }
++    cur = s.value;
++    for (int i = 0; i < SLOTS; ++i)
++        slot[i].id = id.v[i], slot[i].x = x.v[i], slot[i].y = y.v[i];
++    if (active >= 0 && slot[active].id != old)
++        release();
++    report();
++}
++
++static void handle(const struct input_event *e)
++{
++    if (e->type == EV_SYN && e->code == SYN_DROPPED) { dropped = 1; return; }
++    if (e->type == EV_SYN && e->code == SYN_REPORT) {
++        if (dropped) dropped = 0, resync();
++        else report();
++        return;
++    }
++    if (dropped || e->type != EV_ABS) return;
++    if (e->code == ABS_MT_SLOT) { cur = e->value; return; }
++    if (cur < 0 || cur >= SLOTS) return;
++    if (e->code == ABS_MT_TRACKING_ID) slot[cur].id = e->value;
++    else if (e->code == ABS_MT_POSITION_X) slot[cur].x = e->value;
++    else if (e->code == ABS_MT_POSITION_Y) slot[cur].y = e->value;
++}
++
++static void open_panel(void)
++{
++    static Uint32 next;
++    if (next && !SDL_TICKS_PASSED(SDL_GetTicks(), next)) return;
++    next = SDL_GetTicks() + 2000;
++    for (int n = 0; n < 32; ++n) {
++        char path[32], name[64] = "";
++        snprintf(path, sizeof path, "/dev/input/event%d", n);
++        int f = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++        if (f < 0) continue;
++        if (ioctl(f, EVIOCGNAME(sizeof name - 1), name) >= 0 && !strcmp(name, "tlsc6x_touch") &&
++            !ioctl(f, EVIOCGABS(ABS_MT_POSITION_X), &ax) &&
++            !ioctl(f, EVIOCGABS(ABS_MT_POSITION_Y), &ay) &&
++            ax.maximum > ax.minimum && ay.maximum > ay.minimum) {
++            struct input_absinfo s;
++            cur = ioctl(f, EVIOCGABS(ABS_MT_SLOT), &s) ? 0 : s.value;
++            for (int i = 0; i < SLOTS; ++i) slot[i].id = -1;
++            dropped = 0;
++            fd = f;
++            fprintf(stderr, "Fluid touch: %s x %d..%d y %d..%d\n", path,
++                    ax.minimum, ax.maximum, ay.minimum, ay.maximum);
++            return;
++        }
++        close(f);
++    }
++}
++
++void fluid_touch_poll(const SDL_Rect *lcd, int w, int h)
++{
++    view = *lcd;
++    (void)w, (void)h; /* SDL maps window-relative coords to the logical size */
++    if (fd < 0) open_panel();
++    if (fd < 0) return;
++    struct input_event e;
++    ssize_t n;
++    while ((n = read(fd, &e, sizeof e)) == sizeof e)
++        handle(&e);
++    if (n >= 0 || (errno != EAGAIN && errno != EINTR)) {
++        release();
++        close(fd);
++        fd = -1;
++    }
++}
+diff --git a/client/fluid/fluid_touch.h b/client/fluid/fluid_touch.h
+new file mode 100644
+index 0000000..0e8b3db
+--- /dev/null
++++ b/client/fluid/fluid_touch.h
+@@ -0,0 +1,4 @@
++#pragma once
++#include <SDL_rect.h>
++/* lcd: where the game picture sits on the 480x320 panel; w,h: renderer output */
++void fluid_touch_poll(const SDL_Rect *lcd, int w, int h);
+diff --git a/client/fluid/gui/u1_gpu_frame_ipc.h b/client/fluid/gui/u1_gpu_frame_ipc.h
+new file mode 100644
+index 0000000..c5a49e7
+--- /dev/null
++++ b/client/fluid/gui/u1_gpu_frame_ipc.h
+@@ -0,0 +1,139 @@
++#ifndef U1_GPU_FRAME_IPC_H
++#define U1_GPU_FRAME_IPC_H
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <sys/types.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define U1_GPU_FRAME_MAGIC 0x31464755u
++#define U1_GPU_FRAME_VERSION 1u
++#define U1_GPU_FRAME_ARGB8888 0x34325241u
++#define U1_GPU_FRAME_XRGB8888 0x34325258u
++#define U1_GPU_FRAME_LINEAR 0ull
++#define U1_GPU_FRAME_FENCE 1u
++#define U1_GPU_FRAME_MAX_SLOTS 3u
++#define U1_GPU_FRAME_CONTROL_MAGIC 0x31434655u
++#define U1_GPU_FRAME_CONTROL_VERSION 1u
++#define U1_GPU_FRAME_CONTROL_HELLO 1u
++#define U1_GPU_FRAME_CONTROL_RECEIVER_READY 2u
++#define U1_GPU_FRAME_CONTROL_GAME_READY 3u
++#define U1_GPU_FRAME_CONTROL_CANCEL 4u
++#define U1_GPU_FRAME_CONTROL_FLAG_GLES2 1u
++#define U1_GPU_FRAME_CONTROL_FLAG_NATIVE_RELEASE 2u
++#define U1_GPU_FRAME_CONTROL_FLAG_FIXED_SLOTS 4u
++#define U1_GPU_FRAME_CONTROL_FLAGS 7u
++#define U1_GPU_FRAME_EPOCH_GUARD_CAPACITY (2u * U1_GPU_FRAME_MAX_SLOTS)
++
++typedef struct {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t sequence;
++    uint32_t slot;
++    uint32_t fourcc;
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride;
++    uint32_t offset;
++    uint32_t flags;
++    uint64_t modifier;
++    uint64_t timestamp_ns;
++    uint64_t reserved;
++} U1GpuFrame;
++
++typedef struct {
++    uint32_t magic;
++    uint32_t sequence;
++    int32_t status;
++    uint32_t slot;
++} U1GpuFrameAck;
++
++typedef struct {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t stage;
++    uint32_t flags;
++    uint64_t session;
++    uint32_t slots;
++    uint32_t reserved;
++} U1GpuFrameControl;
++
++typedef struct {
++    struct {
++        uint64_t device;
++        uint64_t inode;
++        int buffer_fd;
++        int release_fd;
++        bool held;
++    } slot[U1_GPU_FRAME_EPOCH_GUARD_CAPACITY];
++} U1GpuFrameEpochGuard;
++
++#ifdef __cplusplus
++static_assert(sizeof(U1GpuFrame) == 64, "U1GpuFrame ABI");
++static_assert(sizeof(U1GpuFrameAck) == 16, "U1GpuFrameAck ABI");
++static_assert(sizeof(U1GpuFrameControl) == 32, "U1GpuFrameControl ABI");
++#else
++_Static_assert(sizeof(U1GpuFrame) == 64, "U1GpuFrame ABI");
++_Static_assert(sizeof(U1GpuFrameAck) == 16, "U1GpuFrameAck ABI");
++_Static_assert(sizeof(U1GpuFrameControl) == 32, "U1GpuFrameControl ABI");
++#endif
++
++void u1_gpu_frame_epoch_guard_init(U1GpuFrameEpochGuard *guard);
++int u1_gpu_frame_epoch_guard_hold(U1GpuFrameEpochGuard *guard, int buffer_fd,
++                                  int release_fence_fd);
++int u1_gpu_frame_epoch_guard_check(const U1GpuFrameEpochGuard *guard, int buffer_fd);
++int u1_gpu_frame_epoch_guard_reap(U1GpuFrameEpochGuard *guard);
++int u1_gpu_frame_epoch_guard_wait_any(const U1GpuFrameEpochGuard *guard,
++                                      int cancel_fd, int timeout_ms);
++int u1_gpu_frame_peer_check(int socket_fd, uid_t expected_uid);
++int u1_gpu_frame_peer_pair_check(int data_fd, int control_fd, uid_t expected_uid);
++int u1_gpu_frame_control_send(int socket_fd, uint32_t stage, uint64_t session);
++int u1_gpu_frame_control_send_until(int socket_fd, uint32_t stage,
++                                    uint64_t session, int timeout_ms);
++int u1_gpu_frame_control_send_cancel_until(int socket_fd, uint32_t stage,
++                                           uint64_t session, int timeout_ms,
++                                           int cancel_fd);
++int u1_gpu_frame_control_recv_until(int socket_fd, uint32_t expected_stage,
++                                    uint64_t *session, int timeout_ms);
++int u1_gpu_frame_control_recv_cancel_until(int socket_fd, uint32_t expected_stage,
++                                           uint64_t *session, int timeout_ms,
++                                           int cancel_fd);
++int u1_gpu_frame_wait_dirty(int dirty_fd, int cancel_fd, uint64_t *changes);
++int u1_gpu_frame_wait_until_cancel(int cancel_fd, uint64_t deadline_ns);
++int u1_gpu_frame_fence_wait(int fence_fd, int timeout_ms);
++int u1_gpu_frame_fence_wait_cancel(int fence_fd, int cancel_fd, int timeout_ms);
++int u1_gpu_frame_fence_merge(int first_fence_fd, int second_fence_fd);
++int u1_gpu_frame_send(int socket_fd, const U1GpuFrame *frame, int buffer_fd, int fence_fd);
++int u1_gpu_frame_send_until(int socket_fd, const U1GpuFrame *frame, int buffer_fd,
++                            int fence_fd, int timeout_ms, int cancel_fd);
++int u1_gpu_frame_recv(int socket_fd, U1GpuFrame *frame, int *buffer_fd, int *fence_fd,
++                      uint32_t last_sequence);
++int u1_gpu_frame_recv_until(int socket_fd, U1GpuFrame *frame, int *buffer_fd,
++                             int *fence_fd, uint32_t last_sequence,
++                             int timeout_ms, int cancel_fd);
++int u1_gpu_frame_ack_send(int socket_fd, const U1GpuFrameAck *ack);
++int u1_gpu_frame_ack_recv(int socket_fd, U1GpuFrameAck *ack,
++                          uint32_t expected_sequence, uint32_t expected_slot);
++int u1_gpu_frame_ack_recv_any(int socket_fd, U1GpuFrameAck *ack);
++int u1_gpu_frame_ack_send_fence(int socket_fd, const U1GpuFrameAck *ack, int release_fence_fd);
++int u1_gpu_frame_ack_send_fence_until(int socket_fd, const U1GpuFrameAck *ack,
++                                      int release_fence_fd, int timeout_ms, int cancel_fd);
++int u1_gpu_frame_ack_recv_fence(int socket_fd, U1GpuFrameAck *ack,
++                                uint32_t expected_sequence, uint32_t expected_slot,
++                                int *release_fence_fd);
++int u1_gpu_frame_ack_recv_any_fence(int socket_fd, U1GpuFrameAck *ack, int *release_fence_fd);
++int u1_gpu_frame_ack_recv_any_fence_until(int socket_fd, U1GpuFrameAck *ack,
++                                               int *release_fence_fd, int timeout_ms,
++                                               int cancel_fd);
++int u1_gpu_frame_ack_recv_fence_until(int socket_fd, U1GpuFrameAck *ack,
++                                       uint32_t expected_sequence, uint32_t expected_slot,
++                                       int *release_fence_fd, int timeout_ms, int cancel_fd);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/client/fluid/gui/u1_gpu_game_producer.h b/client/fluid/gui/u1_gpu_game_producer.h
+new file mode 100644
+index 0000000..d1ee788
+--- /dev/null
++++ b/client/fluid/gui/u1_gpu_game_producer.h
+@@ -0,0 +1,32 @@
++#ifndef U1_GPU_GAME_PRODUCER_H
++#define U1_GPU_GAME_PRODUCER_H
++
++#include "gui/u1_gpu_frame_ipc.h"
++
++typedef enum {
++    U1_GPU_GAME_IDLE,
++    U1_GPU_GAME_READY,
++    U1_GPU_GAME_INFLIGHT,
++    U1_GPU_GAME_QUARANTINED
++} U1GpuGameState;
++
++typedef struct {
++    int data_fd;
++    int control_fd;
++    int stop_fd;
++    int release_fd;
++    uint64_t session;
++    uint32_t next_sequence;
++    U1GpuGameState state;
++} U1GpuGameProducer;
++
++int u1_gpu_game_producer_start(U1GpuGameProducer *game, int data_fd,
++                               int control_fd, int stop_fd, uid_t peer_uid,
++                               uint64_t session, int timeout_ms);
++int u1_gpu_game_producer_submit(U1GpuGameProducer *game,
++                                const U1GpuFrame *frame, int buffer_fd,
++                                int acquire_fence_fd, int timeout_ms);
++int u1_gpu_game_producer_reap(U1GpuGameProducer *game, int timeout_ms);
++bool u1_gpu_game_producer_quiescent(const U1GpuGameProducer *game);
++
++#endif
+diff --git a/client/fluid/u1_gpu_frame_ipc.c b/client/fluid/u1_gpu_frame_ipc.c
+new file mode 100644
+index 0000000..3193e9f
+--- /dev/null
++++ b/client/fluid/u1_gpu_frame_ipc.c
+@@ -0,0 +1,1097 @@
++#define _GNU_SOURCE
++#include "gui/u1_gpu_frame_ipc.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/sync_file.h>
++#include <linux/magic.h>
++#include <poll.h>
++#include <time.h>
++#include <sys/ioctl.h>
++#include <stddef.h>
++#include <stdbool.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/vfs.h>
++#include <sys/uio.h>
++#include <unistd.h>
++
++int u1_gpu_frame_peer_check(int socket_fd, uid_t expected_uid)
++{
++    int type = 0;
++    socklen_t length = sizeof(type);
++    if (getsockopt(socket_fd, SOL_SOCKET, SO_TYPE, &type, &length))
++        return -errno;
++    if (length != sizeof(type) || type != SOCK_SEQPACKET)
++        return -EPROTOTYPE;
++    struct ucred peer;
++    length = sizeof(peer);
++    if (getsockopt(socket_fd, SOL_SOCKET, SO_PEERCRED, &peer, &length))
++        return -errno;
++    return length == sizeof(peer) && peer.uid == expected_uid ? 0 : -EACCES;
++}
++
++int u1_gpu_frame_peer_pair_check(int data_fd, int control_fd, uid_t expected_uid)
++{
++    if (data_fd == control_fd)
++        return -EINVAL;
++    int data_valid = u1_gpu_frame_peer_check(data_fd, expected_uid);
++    if (data_valid)
++        return data_valid;
++    int control_valid = u1_gpu_frame_peer_check(control_fd, expected_uid);
++    if (control_valid)
++        return control_valid;
++    struct ucred data_peer, control_peer;
++    socklen_t data_length = sizeof(data_peer), control_length = sizeof(control_peer);
++    if (getsockopt(data_fd, SOL_SOCKET, SO_PEERCRED, &data_peer, &data_length) ||
++        getsockopt(control_fd, SOL_SOCKET, SO_PEERCRED, &control_peer, &control_length))
++        return -errno;
++    if (data_length != sizeof(data_peer) || control_length != sizeof(control_peer) ||
++        data_peer.pid <= 0 || data_peer.pid != control_peer.pid ||
++        data_peer.uid != control_peer.uid || data_peer.gid != control_peer.gid)
++        return -EACCES;
++    uint64_t data_cookie = 0, control_cookie = 0;
++    socklen_t data_cookie_len = sizeof(data_cookie), control_cookie_len = sizeof(control_cookie);
++    if (getsockopt(data_fd, SOL_SOCKET, SO_COOKIE, &data_cookie, &data_cookie_len) ||
++        getsockopt(control_fd, SOL_SOCKET, SO_COOKIE, &control_cookie, &control_cookie_len))
++        return -errno;
++    if (data_cookie_len != sizeof(data_cookie) ||
++        control_cookie_len != sizeof(control_cookie) || !data_cookie ||
++        !control_cookie || data_cookie == control_cookie)
++        return -EINVAL;
++    return 0;
++}
++
++int u1_gpu_frame_control_send(int socket_fd, uint32_t stage, uint64_t session)
++{
++    if (!session || stage < U1_GPU_FRAME_CONTROL_HELLO || stage > U1_GPU_FRAME_CONTROL_CANCEL)
++        return -EINVAL;
++    const U1GpuFrameControl control = {
++        .magic = U1_GPU_FRAME_CONTROL_MAGIC,
++        .version = U1_GPU_FRAME_CONTROL_VERSION,
++        .stage = stage,
++        .flags = U1_GPU_FRAME_CONTROL_FLAGS,
++        .session = session,
++        .slots = U1_GPU_FRAME_MAX_SLOTS
++    };
++    ssize_t count = send(socket_fd, &control, sizeof(control), MSG_NOSIGNAL | MSG_DONTWAIT);
++    return count == sizeof(control) ? 0 : count < 0 ? -errno : -EIO;
++}
++
++static int u1_gpu_frame_cancel_pending(int cancel_fd);
++static int u1_gpu_frame_wait_readable(int socket_fd, int cancel_fd, int64_t deadline);
++
++static int u1_gpu_frame_control_send_impl(int socket_fd, uint32_t stage,
++                                          uint64_t session, int timeout_ms,
++                                          int cancel_fd)
++{
++    if (timeout_ms < 0 || timeout_ms > 5000 || cancel_fd < -1 ||
++        cancel_fd == socket_fd || !session ||
++        stage < U1_GPU_FRAME_CONTROL_HELLO || stage > U1_GPU_FRAME_CONTROL_CANCEL)
++        return -EINVAL;
++    int cancelled = u1_gpu_frame_cancel_pending(cancel_fd);
++    if (cancelled)
++        return cancelled;
++    int sent = u1_gpu_frame_control_send(socket_fd, stage, session);
++    unsigned send_interruptions = sent == -EINTR;
++    if (sent != -EAGAIN && sent != -EWOULDBLOCK && sent != -EINTR)
++        return sent;
++    if (!timeout_ms)
++        return -ETIMEDOUT;
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now))
++        return -errno;
++    int64_t deadline = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + timeout_ms;
++    unsigned interruptions = 0;
++    for (;;) {
++        if (clock_gettime(CLOCK_MONOTONIC, &now))
++            return -errno;
++        int64_t left = deadline - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
++        if (left <= 0)
++            return -ETIMEDOUT;
++        struct pollfd items[2] = {{.fd = socket_fd, .events = POLLOUT},
++                                  {.fd = cancel_fd, .events = POLLIN}};
++        int result = poll(items, cancel_fd >= 0 ? 2 : 1, (int)left);
++        if (result > 0) {
++            interruptions = 0;
++            if (cancel_fd >= 0 && (items[1].revents & POLLIN))
++                return -ECANCELED;
++            if (cancel_fd >= 0 && items[1].revents)
++                return -EINVAL;
++            if ((items[0].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
++                !(items[0].revents & POLLOUT))
++                return -EPIPE;
++            cancelled = u1_gpu_frame_cancel_pending(cancel_fd);
++            if (cancelled)
++                return cancelled;
++            if (clock_gettime(CLOCK_MONOTONIC, &now))
++                return -errno;
++            if ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 >= deadline)
++                return -ETIMEDOUT;
++            sent = u1_gpu_frame_control_send(socket_fd, stage, session);
++            if (sent == -EINTR && ++send_interruptions >= 8)
++                return -EINTR;
++            if (sent != -EAGAIN && sent != -EWOULDBLOCK && sent != -EINTR)
++                return sent;
++            if (sent != -EINTR)
++                send_interruptions = 0;
++            if (clock_gettime(CLOCK_MONOTONIC, &now))
++                return -errno;
++            left = deadline - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
++            if (left <= 0)
++                return -ETIMEDOUT;
++            struct pollfd stop = {.fd = cancel_fd, .events = POLLIN};
++            result = poll(&stop, cancel_fd >= 0 ? 1 : 0,
++                          left < 2 ? (int)left : 2);
++            if (result > 0) {
++                if (stop.revents & POLLIN)
++                    return -ECANCELED;
++                return -EINVAL;
++            }
++            if (result < 0 && (errno != EINTR || ++interruptions >= 8))
++                return -errno;
++        } else if (!result) {
++            return -ETIMEDOUT;
++        } else if (errno != EINTR || ++interruptions >= 8) {
++            return -errno;
++        }
++    }
++}
++
++int u1_gpu_frame_control_send_until(int socket_fd, uint32_t stage,
++                                    uint64_t session, int timeout_ms)
++{
++    return u1_gpu_frame_control_send_impl(socket_fd, stage, session, timeout_ms, -1);
++}
++
++int u1_gpu_frame_control_send_cancel_until(int socket_fd, uint32_t stage,
++                                           uint64_t session, int timeout_ms,
++                                           int cancel_fd)
++{
++    if (cancel_fd < 0)
++        return -EINVAL;
++    return u1_gpu_frame_control_send_impl(socket_fd, stage, session,
++                                          timeout_ms, cancel_fd);
++}
++
++static int u1_gpu_frame_control_recv_impl(int socket_fd, uint32_t expected_stage,
++                                          uint64_t *session, int timeout_ms,
++                                          int cancel_fd)
++{
++    if (!session || expected_stage < U1_GPU_FRAME_CONTROL_HELLO ||
++        expected_stage > U1_GPU_FRAME_CONTROL_CANCEL || timeout_ms < 0 ||
++        timeout_ms > 5000 || cancel_fd < -1 || cancel_fd == socket_fd ||
++        (expected_stage != U1_GPU_FRAME_CONTROL_HELLO && !*session))
++        return -EINVAL;
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now))
++        return -errno;
++    int64_t deadline = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + timeout_ms;
++    bool retry = false;
++    unsigned receive_interruptions = 0;
++    for (;;) {
++        int cancelled = u1_gpu_frame_cancel_pending(cancel_fd);
++        if (cancelled)
++            return cancelled;
++        if (retry && timeout_ms) {
++            if (clock_gettime(CLOCK_MONOTONIC, &now))
++                return -errno;
++            if ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 >= deadline)
++                return -ETIMEDOUT;
++        }
++        U1GpuFrameControl incoming = {0};
++        struct iovec payload = {.iov_base = &incoming, .iov_len = sizeof(incoming)};
++        struct msghdr message = {.msg_iov = &payload, .msg_iovlen = 1};
++        ssize_t count = recvmsg(socket_fd, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
++        if (count >= 0) {
++            if (!count)
++                return -EPIPE;
++            if (count != sizeof(incoming) || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
++                incoming.magic != U1_GPU_FRAME_CONTROL_MAGIC ||
++                incoming.version != U1_GPU_FRAME_CONTROL_VERSION ||
++                incoming.flags != U1_GPU_FRAME_CONTROL_FLAGS ||
++                incoming.slots != U1_GPU_FRAME_MAX_SLOTS || incoming.reserved ||
++                !incoming.session || (*session && incoming.session != *session))
++                return -EPROTO;
++            if (expected_stage != U1_GPU_FRAME_CONTROL_CANCEL &&
++                incoming.stage == U1_GPU_FRAME_CONTROL_CANCEL)
++                return -ECANCELED;
++            if (incoming.stage != expected_stage)
++                return -EPROTO;
++            if (expected_stage == U1_GPU_FRAME_CONTROL_HELLO && !*session)
++                *session = incoming.session;
++            return 0;
++        }
++        if (errno == EINTR && ++receive_interruptions >= 8)
++            return -EINTR;
++        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
++            return -errno;
++        if (errno != EINTR)
++            receive_interruptions = 0;
++        if (!timeout_ms)
++            return -ETIMEDOUT;
++        retry = true;
++        int result = u1_gpu_frame_wait_readable(socket_fd, cancel_fd, deadline);
++        if (result)
++            return result;
++    }
++}
++
++int u1_gpu_frame_control_recv_until(int socket_fd, uint32_t expected_stage,
++                                    uint64_t *session, int timeout_ms)
++{
++    return u1_gpu_frame_control_recv_impl(socket_fd, expected_stage,
++                                          session, timeout_ms, -1);
++}
++
++int u1_gpu_frame_control_recv_cancel_until(int socket_fd, uint32_t expected_stage,
++                                           uint64_t *session, int timeout_ms,
++                                           int cancel_fd)
++{
++    if (cancel_fd < 0)
++        return -EINVAL;
++    return u1_gpu_frame_control_recv_impl(socket_fd, expected_stage,
++                                          session, timeout_ms, cancel_fd);
++}
++
++static int u1_gpu_frame_fence_info(int fd, struct sync_file_info *info)
++{
++    for (unsigned attempt = 0; attempt < 8; ++attempt) {
++        memset(info, 0, sizeof(*info));
++        if (!ioctl(fd, SYNC_IOC_FILE_INFO, info))
++            return 0;
++        if (errno != EINTR)
++            return -1;
++    }
++    errno = EINTR;
++    return -1;
++}
++
++static bool u1_gpu_frame_fence_valid(int fd)
++{
++    struct sync_file_info info;
++    return fd >= 0 && u1_gpu_frame_fence_info(fd, &info) == 0 &&
++           info.num_fences && info.status >= 0;
++}
++
++int u1_gpu_frame_wait_until_cancel(int cancel_fd, uint64_t deadline_ns)
++{
++    if (cancel_fd < 0 || !deadline_ns)
++        return -EINVAL;
++    unsigned interruptions = 0;
++    for (;;) {
++        struct timespec now;
++        if (clock_gettime(CLOCK_MONOTONIC, &now))
++            return -errno;
++        uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ull + now.tv_nsec;
++        uint64_t left = deadline_ns > now_ns ? deadline_ns - now_ns : 0;
++        struct timespec duration = {.tv_sec = (time_t)(left / 1000000000ull),
++                                    .tv_nsec = (long)(left % 1000000000ull)};
++        struct pollfd stop = {.fd = cancel_fd, .events = POLLIN};
++        int ready = ppoll(&stop, 1, &duration, NULL);
++        if (ready > 0)
++            return stop.revents & POLLIN ? -ECANCELED : -EINVAL;
++        if (!ready) {
++            if (!left)
++                return 0;
++            interruptions = 0;
++            continue;
++        }
++        if (errno != EINTR || ++interruptions >= 8)
++            return -errno;
++    }
++}
++
++int u1_gpu_frame_wait_dirty(int dirty_fd, int cancel_fd, uint64_t *changes)
++{
++    if (!changes || dirty_fd < 0 || cancel_fd < 0 || dirty_fd == cancel_fd)
++        return -EINVAL;
++    *changes = 0;
++    struct pollfd fds[2] = {{.fd = dirty_fd, .events = POLLIN},
++                            {.fd = cancel_fd, .events = POLLIN}};
++    unsigned interrupted = 0;
++    unsigned read_interruptions = 0;
++    for (;;) {
++        fds[0].revents = 0;
++        fds[1].revents = 0;
++        int ready = poll(fds, 2, -1);
++        if (ready < 0) {
++            if (errno == EINTR && ++interrupted < 8)
++                continue;
++            return -errno;
++        }
++        interrupted = 0;
++        if (fds[1].revents & POLLIN)
++            return -ECANCELED;
++        if (fds[1].revents)
++            return -EINVAL;
++        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
++            return -EPIPE;
++        if (!(fds[0].revents & POLLIN))
++            return -EIO;
++        uint64_t count = 0;
++        ssize_t length = read(dirty_fd, &count, sizeof(count));
++        if (length < 0 && errno == EINTR && ++read_interruptions < 8)
++            continue;
++        if (length < 0 && errno == EAGAIN)
++            continue;
++        if (length != sizeof(count) || !count)
++            return length < 0 ? -errno : -EIO;
++        int stopped = u1_gpu_frame_cancel_pending(cancel_fd);
++        if (stopped)
++            return stopped;
++        *changes = count;
++        return 0;
++    }
++}
++
++static int u1_gpu_frame_fence_wait_impl(int fence_fd, int cancel_fd, int timeout_ms)
++{
++    if (timeout_ms < 0 || timeout_ms > 5000 || fence_fd < 0 ||
++        cancel_fd == fence_fd)
++        return -EINVAL;
++    struct sync_file_info info;
++    if (u1_gpu_frame_fence_info(fence_fd, &info) ||
++        !info.num_fences || info.status < 0)
++        return -EINVAL;
++    if (info.status == 1)
++        return u1_gpu_frame_cancel_pending(cancel_fd);
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now))
++        return -errno;
++    int64_t deadline = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + timeout_ms;
++    int remaining = timeout_ms;
++    unsigned interruptions = 0;
++    for (;;) {
++        struct pollfd items[2] = {{.fd = fence_fd, .events = POLLIN},
++                                  {.fd = cancel_fd, .events = POLLIN}};
++        int result = poll(items, cancel_fd >= 0 ? 2 : 1, remaining);
++        if (result > 0) {
++            if (cancel_fd >= 0 && (items[1].revents & POLLIN))
++                return -ECANCELED;
++            if (cancel_fd >= 0 && items[1].revents)
++                return -EINVAL;
++            if (!(items[0].revents & POLLIN) ||
++                (items[0].revents & (POLLERR | POLLHUP | POLLNVAL)))
++                return -EIO;
++            if (u1_gpu_frame_fence_info(fence_fd, &info) ||
++                !info.num_fences || info.status != 1)
++                return -EIO;
++            return u1_gpu_frame_cancel_pending(cancel_fd);
++        }
++        if (!result)
++            return -ETIMEDOUT;
++        if (errno != EINTR || ++interruptions >= 8)
++            return -errno;
++        if (clock_gettime(CLOCK_MONOTONIC, &now))
++            return -errno;
++        int64_t left = deadline - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
++        if (left <= 0)
++            return -ETIMEDOUT;
++        remaining = (int)left;
++    }
++}
++
++int u1_gpu_frame_fence_wait(int fence_fd, int timeout_ms)
++{
++    return u1_gpu_frame_fence_wait_impl(fence_fd, -1, timeout_ms);
++}
++
++int u1_gpu_frame_fence_wait_cancel(int fence_fd, int cancel_fd, int timeout_ms)
++{
++    if (cancel_fd < 0)
++        return -EINVAL;
++    return u1_gpu_frame_fence_wait_impl(fence_fd, cancel_fd, timeout_ms);
++}
++
++int u1_gpu_frame_fence_merge(int first_fence_fd, int second_fence_fd)
++{
++    if (!u1_gpu_frame_fence_valid(first_fence_fd) ||
++        !u1_gpu_frame_fence_valid(second_fence_fd))
++        return -EINVAL;
++    struct sync_merge_data merge = {.fd2 = second_fence_fd, .fence = -1};
++    memcpy(merge.name, "u1-frame-release", sizeof("u1-frame-release"));
++    if (ioctl(first_fence_fd, SYNC_IOC_MERGE, &merge))
++        return -errno;
++    if (!u1_gpu_frame_fence_valid(merge.fence)) {
++        if (merge.fence >= 0)
++            close(merge.fence);
++        return -EIO;
++    }
++    int flags = fcntl(merge.fence, F_GETFD);
++    if (flags < 0 || fcntl(merge.fence, F_SETFD, flags | FD_CLOEXEC)) {
++        int error = errno;
++        close(merge.fence);
++        return -error;
++    }
++    return merge.fence;
++}
++
++void u1_gpu_frame_epoch_guard_init(U1GpuFrameEpochGuard *guard)
++{
++    if (guard)
++        memset(guard, 0, sizeof(*guard));
++}
++
++int u1_gpu_frame_epoch_guard_hold(U1GpuFrameEpochGuard *guard, int buffer_fd,
++                                  int release_fence_fd)
++{
++    if (!guard || !u1_gpu_frame_fence_valid(release_fence_fd))
++        return -EINVAL;
++    struct stat st;
++    struct statfs fs;
++    if (fstat(buffer_fd, &st) || fstatfs(buffer_fd, &fs) ||
++        (unsigned long)fs.f_type != DMA_BUF_MAGIC)
++        return -EINVAL;
++    unsigned empty = U1_GPU_FRAME_EPOCH_GUARD_CAPACITY;
++    for (unsigned i = 0; i < U1_GPU_FRAME_EPOCH_GUARD_CAPACITY; ++i) {
++        if (!guard->slot[i].held) {
++            if (empty == U1_GPU_FRAME_EPOCH_GUARD_CAPACITY)
++                empty = i;
++        } else if (guard->slot[i].device == (uint64_t)st.st_dev &&
++                   guard->slot[i].inode == (uint64_t)st.st_ino) {
++            return -EALREADY;
++        }
++    }
++    if (empty == U1_GPU_FRAME_EPOCH_GUARD_CAPACITY)
++        return -ENOSPC;
++    int owned_buffer = fcntl(buffer_fd, F_DUPFD_CLOEXEC, 0);
++    if (owned_buffer < 0)
++        return -errno;
++    int owned_fence = fcntl(release_fence_fd, F_DUPFD_CLOEXEC, 0);
++    if (owned_fence < 0) {
++        int error = errno;
++        close(owned_buffer);
++        return -error;
++    }
++    guard->slot[empty].device = (uint64_t)st.st_dev;
++    guard->slot[empty].inode = (uint64_t)st.st_ino;
++    guard->slot[empty].buffer_fd = owned_buffer;
++    guard->slot[empty].release_fd = owned_fence;
++    guard->slot[empty].held = true;
++    return 0;
++}
++
++int u1_gpu_frame_epoch_guard_check(const U1GpuFrameEpochGuard *guard, int buffer_fd)
++{
++    if (!guard)
++        return -EINVAL;
++    struct stat st;
++    struct statfs fs;
++    if (fstat(buffer_fd, &st) || fstatfs(buffer_fd, &fs) ||
++        (unsigned long)fs.f_type != DMA_BUF_MAGIC)
++        return -EINVAL;
++    for (unsigned i = 0; i < U1_GPU_FRAME_EPOCH_GUARD_CAPACITY; ++i)
++        if (guard->slot[i].held && guard->slot[i].device == (uint64_t)st.st_dev &&
++            guard->slot[i].inode == (uint64_t)st.st_ino)
++            return -EBUSY;
++    return 0;
++}
++
++int u1_gpu_frame_epoch_guard_reap(U1GpuFrameEpochGuard *guard)
++{
++    if (!guard)
++        return -EINVAL;
++    int released = 0, error = 0;
++    for (unsigned i = 0; i < U1_GPU_FRAME_EPOCH_GUARD_CAPACITY; ++i) {
++        if (!guard->slot[i].held)
++            continue;
++        int result = u1_gpu_frame_fence_wait(guard->slot[i].release_fd, 0);
++        if (result == -ETIMEDOUT)
++            continue;
++        if (result) {
++            if (!error)
++                error = result;
++            continue;
++        }
++        close(guard->slot[i].release_fd);
++        close(guard->slot[i].buffer_fd);
++        guard->slot[i].held = false;
++        ++released;
++    }
++    return error ? error : released;
++}
++
++int u1_gpu_frame_epoch_guard_wait_any(const U1GpuFrameEpochGuard *guard,
++                                      int cancel_fd, int timeout_ms)
++{
++    if (!guard || cancel_fd < -1 || timeout_ms < 0 || timeout_ms > 5000)
++        return -EINVAL;
++    struct pollfd fds[U1_GPU_FRAME_EPOCH_GUARD_CAPACITY + 1] = {0};
++    unsigned count = 0;
++    for (unsigned i = 0; i < U1_GPU_FRAME_EPOCH_GUARD_CAPACITY; ++i) {
++        if (!guard->slot[i].held)
++            continue;
++        int fd = guard->slot[i].release_fd;
++        if (fd < 0 || fd == cancel_fd)
++            return -EINVAL;
++        fds[count++] = (struct pollfd){.fd = fd, .events = POLLIN};
++    }
++    if (!count)
++        return -ENOENT;
++    if (cancel_fd >= 0)
++        fds[count++] = (struct pollfd){.fd = cancel_fd, .events = POLLIN};
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now))
++        return -errno;
++    int64_t deadline = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + timeout_ms;
++    unsigned interruptions = 0;
++    for (;;) {
++        if (clock_gettime(CLOCK_MONOTONIC, &now))
++            return -errno;
++        int64_t left = deadline - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
++        if (timeout_ms && left <= 0)
++            return -ETIMEDOUT;
++        for (unsigned i = 0; i < count; ++i)
++            fds[i].revents = 0;
++        int result = poll(fds, count, timeout_ms ? (int)left : 0);
++        if (!result)
++            return -ETIMEDOUT;
++        if (result < 0) {
++            if (errno == EINTR && timeout_ms && ++interruptions < 8)
++                continue;
++            return errno == EINTR && !timeout_ms ? -ETIMEDOUT : -errno;
++        }
++        interruptions = 0;
++        if (cancel_fd >= 0 && (fds[count - 1].revents & POLLIN))
++            return -ECANCELED;
++        if (cancel_fd >= 0 && fds[count - 1].revents)
++            return -EINVAL;
++        int cancelled = u1_gpu_frame_cancel_pending(cancel_fd);
++        if (cancelled)
++            return cancelled;
++        int error = -EIO;
++        for (unsigned i = 0; i < count - (cancel_fd >= 0); ++i) {
++            if (fds[i].revents & POLLIN) {
++                int ready = u1_gpu_frame_fence_wait(fds[i].fd, 0);
++                if (!ready)
++                    return u1_gpu_frame_cancel_pending(cancel_fd);
++                if (ready != -ETIMEDOUT)
++                    error = ready;
++            }
++        }
++        return error;
++    }
++}
++
++static int u1_gpu_frame_cancel_pending(int cancel_fd)
++{
++    if (cancel_fd < 0)
++        return 0;
++    struct pollfd item = {.fd = cancel_fd, .events = POLLIN};
++    int result = -1;
++    for (unsigned i = 0; i < 8; ++i) {
++        result = poll(&item, 1, 0);
++        if (result >= 0 || errno != EINTR)
++            break;
++    }
++    if (result < 0)
++        return -errno;
++    if (result > 0) {
++        if (item.revents & POLLIN)
++            return -ECANCELED;
++        return -EINVAL;
++    }
++    return 0;
++}
++
++static int u1_gpu_frame_wait_writable(int socket_fd, int cancel_fd, int64_t deadline)
++{
++    unsigned interruptions = 0;
++    for (;;) {
++        struct timespec now;
++        if (clock_gettime(CLOCK_MONOTONIC, &now))
++            return -errno;
++        int64_t left = deadline - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
++        if (left <= 0)
++            return -ETIMEDOUT;
++        struct pollfd items[2] = {{.fd = socket_fd, .events = POLLOUT},
++                                  {.fd = cancel_fd, .events = POLLIN}};
++        int result = poll(items, cancel_fd >= 0 ? 2 : 1, (int)left);
++        if (result > 0) {
++            if (cancel_fd >= 0 && (items[1].revents & POLLIN))
++                return -ECANCELED;
++            if (cancel_fd >= 0 && items[1].revents)
++                return -EINVAL;
++            if (items[0].revents & (POLLERR | POLLHUP | POLLNVAL))
++                return -EPIPE;
++            if (items[0].revents & POLLOUT)
++                return 0;
++            return -EIO;
++        }
++        if (!result)
++            return -ETIMEDOUT;
++        if (errno != EINTR || ++interruptions >= 8)
++            return -errno;
++    }
++}
++
++static int u1_gpu_frame_backoff(int cancel_fd, int64_t deadline)
++{
++    for (unsigned attempt = 0; attempt < 8; ++attempt) {
++        struct timespec now;
++        if (clock_gettime(CLOCK_MONOTONIC, &now))
++            return -errno;
++        int64_t left = deadline - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
++        if (left <= 0)
++            return -ETIMEDOUT;
++        struct pollfd stop = {.fd = cancel_fd, .events = POLLIN};
++        int result = poll(&stop, cancel_fd >= 0 ? 1 : 0, left < 2 ? (int)left : 2);
++        if (result > 0 && (stop.revents & POLLIN))
++            return -ECANCELED;
++        if (result > 0 && stop.revents)
++            return -EINVAL;
++        if (result >= 0)
++            return 0;
++        if (errno != EINTR)
++            return -errno;
++    }
++    return -EINTR;
++}
++
++static int u1_gpu_frame_wait_readable(int socket_fd, int cancel_fd, int64_t deadline)
++{
++    unsigned interruptions = 0;
++    for (;;) {
++        struct timespec now;
++        if (clock_gettime(CLOCK_MONOTONIC, &now))
++            return -errno;
++        int64_t left = deadline - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
++        if (left <= 0)
++            return -ETIMEDOUT;
++        struct pollfd items[2] = {{.fd = socket_fd, .events = POLLIN},
++                                  {.fd = cancel_fd, .events = POLLIN}};
++        int result = poll(items, cancel_fd >= 0 ? 2 : 1, (int)left);
++        if (result > 0) {
++            if (cancel_fd >= 0 && (items[1].revents & POLLIN))
++                return -ECANCELED;
++            if (cancel_fd >= 0 && items[1].revents)
++                return -EINVAL;
++            if (items[0].revents & (POLLERR | POLLNVAL))
++                return -EPIPE;
++            if (items[0].revents & POLLIN)
++                return 0;
++            return -EPIPE;
++        }
++        if (!result)
++            return -ETIMEDOUT;
++        if (errno != EINTR || ++interruptions >= 8)
++            return -errno;
++    }
++}
++
++static int u1_gpu_frame_validate(const U1GpuFrame *frame, int buffer_fd, int fence_fd)
++{
++    if (!frame || frame->magic != U1_GPU_FRAME_MAGIC ||
++        frame->version != U1_GPU_FRAME_VERSION || !frame->sequence ||
++        frame->slot >= U1_GPU_FRAME_MAX_SLOTS ||
++        (frame->fourcc != U1_GPU_FRAME_ARGB8888 &&
++         frame->fourcc != U1_GPU_FRAME_XRGB8888) ||
++        !frame->width || !frame->height || frame->width > 4096 || frame->height > 4096 ||
++        frame->stride < (uint64_t)frame->width * 4 || frame->stride > 16384 ||
++        ((frame->stride | frame->offset) & 3u) ||
++        frame->modifier != U1_GPU_FRAME_LINEAR || frame->reserved ||
++        (frame->flags & ~U1_GPU_FRAME_FENCE) ||
++        !!(frame->flags & U1_GPU_FRAME_FENCE) != (fence_fd >= 0) || buffer_fd < 0)
++        return -EINVAL;
++    struct stat st;
++    struct statfs fs;
++    if (fstat(buffer_fd, &st) || fstatfs(buffer_fd, &fs) ||
++        (unsigned long)fs.f_type != DMA_BUF_MAGIC || st.st_size < 0 ||
++        (uint64_t)frame->offset + (uint64_t)frame->stride * frame->height > (uint64_t)st.st_size)
++        return -EINVAL;
++    return 0;
++}
++
++int u1_gpu_frame_send(int socket_fd, const U1GpuFrame *frame, int buffer_fd, int fence_fd)
++{
++    int valid = u1_gpu_frame_validate(frame, buffer_fd, fence_fd);
++    if (valid)
++        return valid;
++    if (fence_fd >= 0 && !u1_gpu_frame_fence_valid(fence_fd))
++        return -EINVAL;
++    int descriptors[2] = {buffer_fd, fence_fd};
++    union {struct cmsghdr align; unsigned char bytes[CMSG_SPACE(2 * sizeof(int))];} control = {0};
++    struct iovec payload = {.iov_base = (void *)frame, .iov_len = sizeof(*frame)};
++    struct msghdr message = {
++        .msg_iov = &payload, .msg_iovlen = 1,
++        .msg_control = control.bytes,
++        .msg_controllen = CMSG_SPACE((1u + (fence_fd >= 0)) * sizeof(int))
++    };
++    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
++    header->cmsg_level = SOL_SOCKET;
++    header->cmsg_type = SCM_RIGHTS;
++    header->cmsg_len = CMSG_LEN((1u + (fence_fd >= 0)) * sizeof(int));
++    memcpy(CMSG_DATA(header), descriptors, (1u + (fence_fd >= 0)) * sizeof(int));
++    ssize_t count = sendmsg(socket_fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
++    return count == sizeof(*frame) ? 0 : count < 0 ? -errno : -EIO;
++}
++
++int u1_gpu_frame_send_until(int socket_fd, const U1GpuFrame *frame, int buffer_fd,
++                            int fence_fd, int timeout_ms, int cancel_fd)
++{
++    if (timeout_ms < 0 || timeout_ms > 5000 || cancel_fd < -1 || cancel_fd == socket_fd)
++        return -EINVAL;
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now))
++        return -errno;
++    int64_t deadline = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + timeout_ms;
++    bool retry = false;
++    unsigned send_interruptions = 0;
++    for (;;) {
++        int result = u1_gpu_frame_cancel_pending(cancel_fd);
++        if (result)
++            return result;
++        if (retry) {
++            if (clock_gettime(CLOCK_MONOTONIC, &now))
++                return -errno;
++            if ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 >= deadline)
++                return -ETIMEDOUT;
++        }
++        result = u1_gpu_frame_send(socket_fd, frame, buffer_fd, fence_fd);
++        if (result == -EINTR && ++send_interruptions >= 8)
++            return -EINTR;
++        if (result != -EAGAIN && result != -EWOULDBLOCK && result != -EINTR)
++            return result;
++        if (result != -EINTR)
++            send_interruptions = 0;
++        if (!timeout_ms)
++            return -ETIMEDOUT;
++        if (retry && (result = u1_gpu_frame_backoff(cancel_fd, deadline)))
++            return result;
++        retry = true;
++        result = u1_gpu_frame_wait_writable(socket_fd, cancel_fd, deadline);
++        if (result)
++            return result;
++    }
++}
++
++int u1_gpu_frame_recv(int socket_fd, U1GpuFrame *frame, int *buffer_fd, int *fence_fd,
++                      uint32_t last_sequence)
++{
++    if (!frame || !buffer_fd || !fence_fd)
++        return -EINVAL;
++    *buffer_fd = -1;
++    *fence_fd = -1;
++    U1GpuFrame incoming = {0};
++    int descriptors[4] = {-1, -1, -1, -1};
++    unsigned received = 0;
++    union {struct cmsghdr align; unsigned char bytes[CMSG_SPACE(4 * sizeof(int))];} control = {0};
++    struct iovec payload = {.iov_base = &incoming, .iov_len = sizeof(incoming)};
++    struct msghdr message = {
++        .msg_iov = &payload, .msg_iovlen = 1,
++        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)
++    };
++    ssize_t count = recvmsg(socket_fd, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
++    if (count < 0)
++        return -errno;
++    int valid = count == sizeof(incoming) &&
++                !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) &&
++                incoming.sequence > last_sequence ? 0 : -EINVAL;
++    for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header;
++         header = CMSG_NXTHDR(&message, header)) {
++        if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
++            header->cmsg_len < CMSG_LEN(0) ||
++            (header->cmsg_len - CMSG_LEN(0)) % sizeof(int)) {
++            valid = -EINVAL;
++            continue;
++        }
++        unsigned n = (unsigned)((header->cmsg_len - CMSG_LEN(0)) / sizeof(int));
++        for (unsigned i = 0; i < n; ++i) {
++            int fd;
++            memcpy(&fd, (unsigned char *)CMSG_DATA(header) + i * sizeof(int), sizeof(int));
++            if (received < 4)
++                descriptors[received++] = fd;
++            else {
++                close(fd);
++                valid = -EINVAL;
++            }
++        }
++    }
++    unsigned expected = 1u + !!(incoming.flags & U1_GPU_FRAME_FENCE);
++    if (received != expected)
++        valid = -EINVAL;
++    if (!valid)
++        valid = u1_gpu_frame_validate(&incoming, descriptors[0],
++                                      expected == 2 ? descriptors[1] : -1);
++    if (!valid && expected == 2 && !u1_gpu_frame_fence_valid(descriptors[1]))
++        valid = -EINVAL;
++    if (!valid) {
++        *frame = incoming;
++        *buffer_fd = descriptors[0];
++        descriptors[0] = -1;
++        if (expected == 2) {
++            *fence_fd = descriptors[1];
++            descriptors[1] = -1;
++        }
++    }
++    for (unsigned i = 0; i < received; ++i)
++        if (descriptors[i] >= 0)
++            close(descriptors[i]);
++    return count == 0 ? -EPIPE : valid;
++}
++
++int u1_gpu_frame_recv_until(int socket_fd, U1GpuFrame *frame, int *buffer_fd,
++                             int *fence_fd, uint32_t last_sequence,
++                             int timeout_ms, int cancel_fd)
++{
++    if (!frame || !buffer_fd || !fence_fd || timeout_ms < 0 || timeout_ms > 5000 ||
++        cancel_fd < -1 || cancel_fd == socket_fd)
++        return -EINVAL;
++    *buffer_fd = -1;
++    *fence_fd = -1;
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now))
++        return -errno;
++    int64_t deadline = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + timeout_ms;
++    bool retry = false;
++    unsigned receive_interruptions = 0;
++    for (;;) {
++        int result = u1_gpu_frame_cancel_pending(cancel_fd);
++        if (result)
++            return result;
++        if (retry) {
++            if (clock_gettime(CLOCK_MONOTONIC, &now))
++                return -errno;
++            if ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 >= deadline)
++                return -ETIMEDOUT;
++        }
++        result = u1_gpu_frame_recv(socket_fd, frame, buffer_fd, fence_fd, last_sequence);
++        if (result == -EINTR && ++receive_interruptions >= 8)
++            return -EINTR;
++        if (result != -EAGAIN && result != -EWOULDBLOCK && result != -EINTR)
++            return result;
++        if (result != -EINTR)
++            receive_interruptions = 0;
++        if (!timeout_ms)
++            return -ETIMEDOUT;
++        retry = true;
++        result = u1_gpu_frame_wait_readable(socket_fd, cancel_fd, deadline);
++        if (result)
++            return result;
++    }
++}
++
++int u1_gpu_frame_ack_send(int socket_fd, const U1GpuFrameAck *ack)
++{
++    if (!ack || ack->magic != U1_GPU_FRAME_MAGIC || !ack->sequence ||
++        ack->slot >= U1_GPU_FRAME_MAX_SLOTS || ack->status > 0 || ack->status < -4095)
++        return -EINVAL;
++    ssize_t count = send(socket_fd, ack, sizeof(*ack), MSG_NOSIGNAL | MSG_DONTWAIT);
++    return count == sizeof(*ack) ? 0 : count < 0 ? -errno : -EIO;
++}
++
++int u1_gpu_frame_ack_send_fence(int socket_fd, const U1GpuFrameAck *ack, int release_fence_fd)
++{
++    if (!ack || ack->magic != U1_GPU_FRAME_MAGIC || !ack->sequence ||
++        ack->slot >= U1_GPU_FRAME_MAX_SLOTS || ack->status > 0 ||
++        ack->status < -4095 || release_fence_fd < 0 ||
++        !u1_gpu_frame_fence_valid(release_fence_fd))
++        return -EINVAL;
++    union {struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(int))];} control = {0};
++    struct iovec payload = {.iov_base = (void *)ack, .iov_len = sizeof(*ack)};
++    struct msghdr message = {.msg_iov = &payload, .msg_iovlen = 1,
++                             .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
++    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
++    header->cmsg_level = SOL_SOCKET;
++    header->cmsg_type = SCM_RIGHTS;
++    header->cmsg_len = CMSG_LEN(sizeof(int));
++    memcpy(CMSG_DATA(header), &release_fence_fd, sizeof(int));
++    ssize_t count = sendmsg(socket_fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
++    return count == sizeof(*ack) ? 0 : count < 0 ? -errno : -EIO;
++}
++
++int u1_gpu_frame_ack_send_fence_until(int socket_fd, const U1GpuFrameAck *ack,
++                                      int release_fence_fd, int timeout_ms, int cancel_fd)
++{
++    if (timeout_ms < 0 || timeout_ms > 5000 || cancel_fd < -1 || cancel_fd == socket_fd)
++        return -EINVAL;
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now))
++        return -errno;
++    int64_t deadline = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + timeout_ms;
++    bool retry = false;
++    unsigned send_interruptions = 0;
++    for (;;) {
++        int result = u1_gpu_frame_cancel_pending(cancel_fd);
++        if (result)
++            return result;
++        if (retry) {
++            if (clock_gettime(CLOCK_MONOTONIC, &now))
++                return -errno;
++            if ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 >= deadline)
++                return -ETIMEDOUT;
++        }
++        result = u1_gpu_frame_ack_send_fence(socket_fd, ack, release_fence_fd);
++        if (result == -EINTR && ++send_interruptions >= 8)
++            return -EINTR;
++        if (result != -EAGAIN && result != -EWOULDBLOCK && result != -EINTR)
++            return result;
++        if (result != -EINTR)
++            send_interruptions = 0;
++        if (!timeout_ms)
++            return -ETIMEDOUT;
++        if (retry && (result = u1_gpu_frame_backoff(cancel_fd, deadline)))
++            return result;
++        retry = true;
++        result = u1_gpu_frame_wait_writable(socket_fd, cancel_fd, deadline);
++        if (result)
++            return result;
++    }
++}
++
++static int u1_gpu_frame_ack_receive(int socket_fd, U1GpuFrameAck *ack,
++                                    uint32_t expected_sequence, uint32_t expected_slot,
++                                    int *release_fence_fd, bool any)
++{
++    if (!ack || (!any && (!expected_sequence || expected_slot >= U1_GPU_FRAME_MAX_SLOTS)))
++        return -EINVAL;
++    if (release_fence_fd)
++        *release_fence_fd = -1;
++    U1GpuFrameAck incoming = {0};
++    int descriptors[4] = {-1, -1, -1, -1};
++    unsigned received = 0;
++    union {struct cmsghdr align; unsigned char bytes[CMSG_SPACE(4 * sizeof(int))];} control = {0};
++    struct iovec payload = {.iov_base = &incoming, .iov_len = sizeof(incoming)};
++    struct msghdr message = {.msg_iov = &payload, .msg_iovlen = 1,
++                             .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
++    ssize_t count = recvmsg(socket_fd, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
++    if (count < 0)
++        return -errno;
++    bool invalid = count != sizeof(incoming) ||
++                   (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
++                   incoming.magic != U1_GPU_FRAME_MAGIC ||
++                   !incoming.sequence || incoming.slot >= U1_GPU_FRAME_MAX_SLOTS ||
++                   (!any && (incoming.sequence != expected_sequence ||
++                             incoming.slot != expected_slot)) ||
++                   incoming.status > 0 || incoming.status < -4095;
++    for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header;
++         header = CMSG_NXTHDR(&message, header)) {
++        if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
++            header->cmsg_len < CMSG_LEN(0) ||
++            (header->cmsg_len - CMSG_LEN(0)) % sizeof(int)) {
++            invalid = true;
++            continue;
++        }
++        unsigned n = (unsigned)((header->cmsg_len - CMSG_LEN(0)) / sizeof(int));
++        for (unsigned i = 0; i < n; ++i) {
++            int fd;
++            memcpy(&fd, (unsigned char *)CMSG_DATA(header) + i * sizeof(int), sizeof(int));
++            if (received < 4)
++                descriptors[received++] = fd;
++            else {
++                close(fd);
++                invalid = true;
++            }
++        }
++    }
++    if (release_fence_fd ? (received != 1u && !(incoming.status < 0 && !received)) : !!received)
++        invalid = true;
++    if (!invalid && release_fence_fd && received && !u1_gpu_frame_fence_valid(descriptors[0]))
++        invalid = true;
++    if (!invalid) {
++        *ack = incoming;
++        if (release_fence_fd && received) {
++            *release_fence_fd = descriptors[0];
++            descriptors[0] = -1;
++        }
++    }
++    for (unsigned i = 0; i < received; ++i)
++        if (descriptors[i] >= 0)
++            close(descriptors[i]);
++    return count == 0 ? -EPIPE : invalid ? -EINVAL : 0;
++}
++
++int u1_gpu_frame_ack_recv(int socket_fd, U1GpuFrameAck *ack,
++                          uint32_t expected_sequence, uint32_t expected_slot)
++{
++    return u1_gpu_frame_ack_receive(socket_fd, ack, expected_sequence, expected_slot, NULL, false);
++}
++
++int u1_gpu_frame_ack_recv_any(int socket_fd, U1GpuFrameAck *ack)
++{
++    return u1_gpu_frame_ack_receive(socket_fd, ack, 0, 0, NULL, true);
++}
++
++int u1_gpu_frame_ack_recv_fence(int socket_fd, U1GpuFrameAck *ack,
++                                uint32_t expected_sequence, uint32_t expected_slot,
++                                int *release_fence_fd)
++{
++    if (!release_fence_fd)
++        return -EINVAL;
++    return u1_gpu_frame_ack_receive(socket_fd, ack, expected_sequence,
++                                    expected_slot, release_fence_fd, false);
++}
++
++int u1_gpu_frame_ack_recv_any_fence(int socket_fd, U1GpuFrameAck *ack, int *release_fence_fd)
++{
++    if (!release_fence_fd)
++        return -EINVAL;
++    return u1_gpu_frame_ack_receive(socket_fd, ack, 0, 0, release_fence_fd, true);
++}
++
++int u1_gpu_frame_ack_recv_any_fence_until(int socket_fd, U1GpuFrameAck *ack,
++                                               int *release_fence_fd, int timeout_ms,
++                                               int cancel_fd)
++{
++    if (!ack || !release_fence_fd || timeout_ms < 0 || timeout_ms > 5000 ||
++        cancel_fd < -1 || cancel_fd == socket_fd)
++        return -EINVAL;
++    *release_fence_fd = -1;
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now))
++        return -errno;
++    int64_t deadline = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + timeout_ms;
++    bool retry = false;
++    unsigned receive_interruptions = 0;
++    for (;;) {
++        int result = u1_gpu_frame_cancel_pending(cancel_fd);
++        if (result)
++            return result;
++        if (retry) {
++            if (clock_gettime(CLOCK_MONOTONIC, &now))
++                return -errno;
++            if ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 >= deadline)
++                return -ETIMEDOUT;
++        }
++        result = u1_gpu_frame_ack_recv_any_fence(socket_fd, ack, release_fence_fd);
++        if (result == -EINTR && ++receive_interruptions >= 8)
++            return -EINTR;
++        if (result != -EAGAIN && result != -EWOULDBLOCK && result != -EINTR)
++            return result;
++        if (result != -EINTR)
++            receive_interruptions = 0;
++        if (!timeout_ms)
++            return -ETIMEDOUT;
++        retry = true;
++        result = u1_gpu_frame_wait_readable(socket_fd, cancel_fd, deadline);
++        if (result)
++            return result;
++    }
++}
++
++int u1_gpu_frame_ack_recv_fence_until(int socket_fd, U1GpuFrameAck *ack,
++                                       uint32_t expected_sequence, uint32_t expected_slot,
++                                       int *release_fence_fd, int timeout_ms, int cancel_fd)
++{
++    if (!ack || !release_fence_fd)
++        return -EINVAL;
++    *release_fence_fd = -1;
++    if (!expected_sequence || expected_slot >= U1_GPU_FRAME_MAX_SLOTS)
++        return -EINVAL;
++    U1GpuFrameAck incoming = {0};
++    int fence = -1;
++    int result = u1_gpu_frame_ack_recv_any_fence_until(socket_fd, &incoming, &fence,
++                                                       timeout_ms, cancel_fd);
++    if (result)
++        return result;
++    if (incoming.sequence != expected_sequence || incoming.slot != expected_slot) {
++        if (fence >= 0)
++            close(fence);
++        return -EPROTO;
++    }
++    *ack = incoming;
++    *release_fence_fd = fence;
++    return 0;
++}
+diff --git a/client/fluid/u1_gpu_game_producer.c b/client/fluid/u1_gpu_game_producer.c
+new file mode 100644
+index 0000000..6934a14
+--- /dev/null
++++ b/client/fluid/u1_gpu_game_producer.c
+@@ -0,0 +1,97 @@
++#include "gui/u1_gpu_game_producer.h"
++
++#include <errno.h>
++#include <string.h>
++#include <unistd.h>
++
++int u1_gpu_game_producer_start(U1GpuGameProducer *game, int data_fd,
++                               int control_fd, int stop_fd, uid_t peer_uid,
++                               uint64_t session, int timeout_ms)
++{
++    if (!game || game->state != U1_GPU_GAME_IDLE || !session ||
++        data_fd < 0 || control_fd < 0 || stop_fd < 0 ||
++        data_fd == stop_fd || control_fd == stop_fd ||
++        timeout_ms < 0 || timeout_ms > 5000)
++        return -EINVAL;
++    int rc = u1_gpu_frame_peer_pair_check(data_fd, control_fd, peer_uid);
++    if (rc)
++        return rc;
++    rc = u1_gpu_frame_control_send_cancel_until(control_fd,
++        U1_GPU_FRAME_CONTROL_HELLO, session, timeout_ms, stop_fd);
++    if (!rc)
++        rc = u1_gpu_frame_control_send_cancel_until(data_fd,
++            U1_GPU_FRAME_CONTROL_HELLO, session, timeout_ms, stop_fd);
++    if (!rc)
++        rc = u1_gpu_frame_control_recv_cancel_until(control_fd,
++            U1_GPU_FRAME_CONTROL_RECEIVER_READY, &session, timeout_ms, stop_fd);
++    if (rc) {
++        game->state = U1_GPU_GAME_QUARANTINED;
++        return rc;
++    }
++    game->data_fd = data_fd;
++    game->control_fd = control_fd;
++    game->stop_fd = stop_fd;
++    game->release_fd = -1;
++    game->session = session;
++    game->next_sequence = 1;
++    game->state = U1_GPU_GAME_READY;
++    return 0;
++}
++
++int u1_gpu_game_producer_submit(U1GpuGameProducer *game,
++                                const U1GpuFrame *frame, int buffer_fd,
++                                int acquire_fence_fd, int timeout_ms)
++{
++    if (!game || !frame || game->state != U1_GPU_GAME_READY ||
++        frame->sequence != game->next_sequence || frame->slot != 0 ||
++        frame->flags != U1_GPU_FRAME_FENCE || acquire_fence_fd < 0 ||
++        timeout_ms < 0 || timeout_ms > 5000)
++        return -EINVAL;
++    int rc = u1_gpu_frame_send_until(game->data_fd, frame, buffer_fd,
++                                     acquire_fence_fd, timeout_ms, game->stop_fd);
++    game->state = rc ? U1_GPU_GAME_QUARANTINED : U1_GPU_GAME_INFLIGHT;
++    return rc;
++}
++
++int u1_gpu_game_producer_reap(U1GpuGameProducer *game, int timeout_ms)
++{
++    if (!game || game->state != U1_GPU_GAME_INFLIGHT ||
++        timeout_ms < 0 || timeout_ms > 5000)
++        return -EINVAL;
++    if (game->release_fd < 0) {
++        U1GpuFrameAck ack = {0};
++        int release = -1;
++        int rc = u1_gpu_frame_ack_recv_fence_until(game->data_fd, &ack,
++            game->next_sequence, 0, &release, timeout_ms, -1);
++        if (rc == -ETIMEDOUT)
++            return rc;
++        if (rc || ack.status || release < 0) {
++            if (release >= 0)
++                close(release);
++            game->state = U1_GPU_GAME_QUARANTINED;
++            return rc ? rc : ack.status ? ack.status : -EPROTO;
++        }
++        game->release_fd = release;
++    }
++    int rc = u1_gpu_frame_fence_wait(game->release_fd, timeout_ms);
++    if (rc == -ETIMEDOUT)
++        return rc;
++    if (rc) {
++        game->state = U1_GPU_GAME_QUARANTINED;
++        return rc;
++    }
++    close(game->release_fd);
++    game->release_fd = -1;
++    if (game->next_sequence == UINT32_MAX) {
++        game->state = U1_GPU_GAME_QUARANTINED;
++        return -EOVERFLOW;
++    }
++    ++game->next_sequence;
++    game->state = U1_GPU_GAME_READY;
++    return 0;
++}
++
++bool u1_gpu_game_producer_quiescent(const U1GpuGameProducer *game)
++{
++    return game && game->state == U1_GPU_GAME_READY && game->release_fd == -1;
++}
+diff --git a/client/renderSDL/ScreenHandler.cpp b/client/renderSDL/ScreenHandler.cpp
+index 09819e1..69f3592 100644
+--- a/client/renderSDL/ScreenHandler.cpp
++++ b/client/renderSDL/ScreenHandler.cpp
+@@ -10,6 +10,9 @@
+ 
+ #include "StdInc.h"
+ #include "ScreenHandler.h"
++#ifdef FLUID_U1
++#include "../fluid/fluid_present.h"
++#endif
+ 
+ #include "SDL_Extensions.h"
+ 
+@@ -651,6 +654,9 @@ void ScreenHandler::clearScreen()
+ {
+ 	SDL_SetRenderDrawColor(mainRenderer, 0, 0, 0, 255);
+ 	SDL_RenderClear(mainRenderer);
++#ifdef FLUID_U1
++	fluid_present(mainRenderer);
++#endif
+ 	SDL_RenderPresent(mainRenderer);
+ }
+ 
+@@ -681,6 +687,9 @@ void ScreenHandler::presentScreenTexture()
+ 	SDL_RenderClear(mainRenderer);
+ 	SDL_RenderCopy(mainRenderer, screenTexture, nullptr, nullptr);
+ 	ENGINE->cursor().render();
++#ifdef FLUID_U1
++	fluid_present(mainRenderer);
++#endif
+ 	SDL_RenderPresent(mainRenderer);
+ }
+ 

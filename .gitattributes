@@ -1,0 +1,5 @@
+*.sh text eol=lf
+*.py text eol=lf
+*.patch -text
+*.c text eol=lf
+*.cmake text eol=lf

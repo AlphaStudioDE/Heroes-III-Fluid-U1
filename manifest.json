@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "id": "heroes3",
+  "title": "Heroes III",
+  "engine": "bin/game",
+  "required_data": ["Data/H3bitmap.lod", "Data/H3sprite.lod"]
+}

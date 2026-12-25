@@ -1,0 +1,15 @@
+*
+!/.gitattributes
+!/.gitignore
+!/*.sh
+!/*.c
+!/*.py
+!/fluid.patch
+!/cross.cmake
+!/manifest.json
+!/catalog.inc.example
+!/README.md
+!/Heroes III/
+!/Heroes III/defaults/
+!/Heroes III/defaults/settings.json
+/manifest.py

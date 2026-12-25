@@ -1,0 +1,17 @@
+{
+  "video": {
+    "resolution": {
+      "width": 800,
+      "height": 600,
+      "scaling": 100
+    },
+    "fullscreen": false,
+    "showIntro": false,
+    "upscalingFilter": "none",
+    "downscalingFilter": "linear",
+    "targetfps": 30,
+    "driver": "software",
+    "cursor": "software",
+    "vsync": false
+  }
+}

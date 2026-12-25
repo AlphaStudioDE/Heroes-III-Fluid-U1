@@ -1,0 +1,10 @@
+/* Add above games_catalog. */
+static const char *const heroes3_assets[] = {
+    "Data/H3bitmap.lod",
+    "Data/H3sprite.lod", NULL
+};
+
+/* Insert into games_catalog. */
+{"Heroes III", GAMES_HOME "/adapters/heroes3/run.py",
+ "A:" GAMES_HOME "/adapters/heroes3/icon.png", GAMES_HOME "/heroes3.usb",
+ GAMES_HOME "/heroes3", heroes3_assets},
