@@ -45,3 +45,7 @@ Normalize directory and file case for Linux. The two LOD names are detection mar
 4. Verify launch.log in the save directory. Confirm first frame, touch permissions and orientation, controller exit, sound, reopening a save, memory use, AI turns and restoration of Fluid on exit or a fault. Never start a print during the test.
 5. Keep the module private pending review of the supplied bridge, dependencies, licenses and corresponding sources. No release or hardware compatibility claim is implied.
 
+
+## ARM64 lab build 0.1.0
+
+The private draft contains a staged engine, launcher, four AI modules and dependencies. 695 payload hashes verified. Both ARM64 binaries returned version 1.7.5 under QEMU with OEM 2.2.0.262 libraries and the Fluid Mali runtime (including the libmali.so.1 symlink). This checks dynamic loading and version reporting only. No game session, map, audio or real touchscreen test has been completed. The SDK manifest passed validation. A supervised adapter and firmware catalog entry are still required.

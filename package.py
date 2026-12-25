@@ -12,6 +12,7 @@ shutil.copytree("build/bin",engine,ignore=shutil.ignore_patterns("*.a"))
 for name in ["config","Mods"]:
     shutil.copytree(Path("src")/name,engine/name,dirs_exist_ok=True)
 paths=[Path("sysroot")/d/"aarch64-linux-gnu" for d in ("usr/lib","lib")]
+paths.append(paths[0]/"pulseaudio")
 system=set("libEGL.so.1 libGLESv2.so.2 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 ld-linux-aarch64.so.1 libresolv.so.2".split())
 pending=[out/"bin/game",engine/"vcmiclient",engine/"vcmiserver",*engine.rglob("*.so*")]
 seen=set()
