@@ -6,7 +6,7 @@ We took Ash out of town on *Arrogance*, rode into a fight and watched the skelet
 
 [Prepare your game files](#prepare-your-game-files) · [Performance](#on-the-printer) · [Build instructions](#build-in-wsl2-or-linux) · [Fluid integration](#integration-checklist)
 
-> **[Download the verified ARM64 build](https://github.com/AlphaStudioDE/Heroes-III-Fluid-U1/releases/tag/v0.1.1-arm64-lab)** · Choose `Heroes-III-Fluid-U1-arm64-lab.tar.gz` for the runtime. The other archives contain source code and license notices. You need your own Heroes III game files and a Fluid Games installation with a compatible Heroes III adapter. A USB stick alone cannot add the missing adapter. The hardware test used a temporary supervised launcher.
+> **[Download the verified ARM64 build](https://github.com/AlphaStudioDE/Heroes-III-Fluid-U1/releases/tag/v0.1.1-arm64-lab)** · Choose `Heroes-III-Fluid-U1-arm64-lab.tar.gz` for the runtime. The other archives contain source code and license notices. You need your own Heroes III game files and a Fluid Games installation with a compatible Heroes III adapter. A USB stick alone cannot add the missing adapter. The public runtime and the Games menu integration are separate. We tested the adapter from an isolated directory on a physical U1. The stock 1.0.17 menu lacks the Heroes III entry.
 
 ## Prepare your game files
 
@@ -28,12 +28,22 @@ Heroes III/
 
 The two LOD files are detection markers. Copying just those two will leave the game incomplete. Keep the engine and Windows executables off the data drive.
 
-4. With the printer idle, connect the drive and check **Fluid Lab → Games**. If Heroes III is missing, check the adapter and catalog registration before changing your files.
-5. On a supported installation, launch Heroes III and choose **New Game → Single Scenario**. To repeat our test, select **Arrogance** and start the game.
+## Launch from Fluid Games
+
+Heroes III uses a dedicated VCMI adapter. The printer stores the engine and libraries. The USB folder contains only the game data. You do not need a GTA-style `fluid-game.json` or any Windows executable.
+
+1. On a build with the Heroes III adapter and catalog entry, leave the printer idle, enable SSH recovery and connect the drive.
+2. Open **Fluid Labs → Games → Add game**, select **Heroes III** and choose **Use this folder**.
+3. Choose **Play from USB** or **Copy to printer**. Keep the drive connected during copying or USB play. Local copy imports the top-level LOD, SND and VID files from Data, H3M maps from Maps and optional MP3 tracks from Mp3. Leave at least 1 GiB free after the copy.
+4. Select **Heroes III** in the library, then **New Game → Single Scenario**. Choose **Arrogance** to repeat our map test.
+
+If the folder is missing, check the two LOD filenames and put at least one .h3m file directly in Maps. If the screen asks for a game module, check the firmware and adapter first. Saves live separately under `/userdata/fluid-games/saves/heroes3`. Existing local installations are preserved.
 
 Save before exiting. Hold **Start + L1 + R1** together for one second to request exit on a compatible controller. Leave the printer idle during play and wait for Fluid to return before printing.
 
 ## On the printer
+
+**Games adapter check.** The dedicated adapter started the engine from local storage both muted and with USB audio at 3% software gain. The menu held about 29.9 FPS and Fluid returned after the timed stop. The full touchscreen installation flow and physical USB copy remain unverified.
 
 **Release verification, 26 December 2026.** We downloaded the ARM64 archive from GitHub, verified all 695 files on the printer and started with a clean profile. The packaged launcher loaded Arrogance and started combat with the corrected AI defaults. The LCD receiver recorded **28.43 FPS** across 2,359 frames in 83 seconds, including startup. The supervisor restored Fluid. This test used a temporary adapter and scripted input.
 
@@ -77,7 +87,7 @@ Each successful run stages a new heroes3-* directory. Inspect system-libs.txt an
 ## Integration checklist
 
 1. Validate manifest.json with the Fluid Games SDK and review catalog.inc.example before adding a catalog entry. The existing Doom-specific supervisor checks PK4 data and cannot launch this module unchanged.
-2. Provide a trusted run.py for play, play-muted and copy. Require printer idle, recovery access, validated data and GUI restoration. Start bin/game as lava with the approved frame receiver. Do not load executable code from USB.
+2. Stage the dedicated Heroes III adapter for play, play-muted and copy alongside the verified runtime. Require printer idle, recovery access, validated data and GUI restoration. Start bin/game as lava with the approved frame receiver. Do not load executable code from USB.
 3. Set U1_GAME_ROOT to the checked data directory, U1_GAME_RUNTIME to the staged module and U1_GAME_SAVE to a writable per-game folder. Pass the Fluid data, control and stop descriptors, receiver UID and session. Provide the selected ALSA configuration and U1_GAME_AUDIO_CARD for sound. Leave the card empty for mute.
 4. Verify launch.log in the save directory. Confirm first frame, touch permissions and orientation, controller exit, sound, reopening a save, memory use, AI turns and restoration of Fluid on exit or a fault. Never start a print during the test.
 
