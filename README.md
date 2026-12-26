@@ -8,6 +8,8 @@ We took Ash out of town on *Arrogance*, rode into a fight and watched the skelet
 
 > **[Download the verified ARM64 build](https://github.com/AlphaStudioDE/Heroes-III-Fluid-U1/releases/tag/v0.1.1-arm64-lab)** · Choose `Heroes-III-Fluid-U1-arm64-lab.tar.gz` for the runtime. The other archives contain source code and license notices. You need your own Heroes III game files and a Fluid Games installation with a compatible Heroes III adapter. A USB stick alone cannot add the missing adapter. The public runtime and the Games menu integration are separate. We tested the adapter from an isolated directory on a physical U1. The stock 1.0.17 menu lacks the Heroes III entry.
 
+**[VCMI runtime · v0.1.1-arm64-lab](https://github.com/AlphaStudioDE/Heroes-III-Fluid-U1/releases/download/v0.1.1-arm64-lab/Heroes-III-Fluid-U1-arm64-lab.tar.gz)** · [Verify the download and check compatibility](LAUNCH-CHECK.md)
+
 ## Prepare your game files
 
 1. Install **Heroes of Might and Magic III Complete** on your computer. We tested the classic GOG edition. The HD Edition has not been tested.
