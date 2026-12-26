@@ -6,7 +6,7 @@ We took Ash out of town on *Arrogance*, rode into a fight and watched the skelet
 
 [Prepare your game files](#prepare-your-game-files) · [Performance](#on-the-printer) · [Build instructions](#build-in-wsl2-or-linux) · [Fluid integration](#integration-checklist)
 
-> **Developer preview 0.1.1** · This repository contains the ARM64 port and build tools. You need your own Heroes III game files and a Fluid Games installation with a compatible Heroes III adapter. A USB stick alone cannot add the missing adapter. The hardware test used a temporary supervised launcher.
+> **[Download the verified ARM64 build](https://github.com/AlphaStudioDE/Heroes-III-Fluid-U1/releases/tag/v0.1.1-arm64-lab)** · Choose `Heroes-III-Fluid-U1-arm64-lab.tar.gz` for the runtime. The other archives contain source code and license notices. You need your own Heroes III game files and a Fluid Games installation with a compatible Heroes III adapter. A USB stick alone cannot add the missing adapter. The hardware test used a temporary supervised launcher.
 
 ## Prepare your game files
 
@@ -34,6 +34,12 @@ The two LOD files are detection markers. Copying just those two will leave the g
 Save before exiting. Hold **Start + L1 + R1** together for one second to request exit on a compatible controller. Leave the printer idle during play and wait for Fluid to return before printing.
 
 ## On the printer
+
+**Release verification, 26 December 2026.** We downloaded the ARM64 archive from GitHub, verified all 695 files on the printer and started with a clean profile. The packaged launcher loaded Arrogance and started combat with the corrected AI defaults. The LCD receiver recorded **28.43 FPS** across 2,359 frames in 83 seconds, including startup. The supervisor restored Fluid. This test used a temporary adapter and scripted input.
+
+### Earlier scene benchmarks
+
+These measurements come from a separate run with the same AI selection.
 
 | Scene | LCD frame rate |
 | --- | ---: |
