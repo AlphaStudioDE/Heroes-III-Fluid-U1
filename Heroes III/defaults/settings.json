@@ -13,5 +13,9 @@
     "driver": "software",
     "cursor": "software",
     "vsync": false
+  },
+  "ai": {
+    "adventureAlliedAI": "Nullkiller",
+    "adventureEnemyAI": "Nullkiller"
   }
 }
