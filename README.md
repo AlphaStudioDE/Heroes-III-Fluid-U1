@@ -1,5 +1,8 @@
 # Heroes III · FluidU1
 
+> **FluidU1 1.3.8 · Compatibility check**  
+> The SHA-256 digest of the complete v0.1.1 ARM64 runtime matches the archive expected by the 1.3.8 importer. Keep the archive intact and supply your own game data separately. Earlier gameplay results were measured on previous builds. We have not run this package on a printer with 1.3.8 yet.
+
 **One more turn. On a 3D printer.**
 
 We took Ash out of town on *Arrogance*, rode into a fight and watched the skeletons win. The Snapmaker U1 ran the game locally, with the original adventure map, music and battle animations on its own 480 × 320 screen.
@@ -45,7 +48,7 @@ If the folder is missing, check the two LOD filenames and put at least one .h3m 
 
 Use the left stick for the cursor and the right stick to pan. Square and Triangle act as left and right mouse buttons. Cross confirms and Circle cancels.
 
-With the FluidU1 Games adapter planned for FluidU1 1.1.0, select the speaker and volume in FluidU1 Audio before launching. Relaunch to pick up changes. Older adapters may still use the 3% test volume. The existing 0.1.1 engine does not need rebuilding.
+With the FluidU1 Games adapter in 1.3.8, select the speaker and volume in FluidU1 Audio before launching. Relaunch to pick up changes. Older adapters may still use the 3% test volume. The existing 0.1.1 engine does not need rebuilding.
 
 On 28 December 2026, a manual recording averaged **28.74 FPS** over 3,053 LCD frames. A separate start test confirmed an upright menu, DualSense input, Jieli playback at the configured 5% and restoration of the printer interface.
 
